@@ -2,6 +2,7 @@ package collect
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -182,5 +183,35 @@ func TestCollectorCapsLabels(t *testing.T) {
 	}
 	if p.Samples[Key{Name: OtherKernels}].Count != 0 {
 		t.Fatal("nothing should reach OtherKernels")
+	}
+}
+
+func TestCollectorNvtx(t *testing.T) {
+	c := New(nil)
+	c.Hello(1, &wire.Hello{PID: 1})
+	decode := wire.NvtxRange{Labels: []string{"decode s3 f#"}, LabelKey: "decode s3 f#", Ranges: 25, SelfNs: 4000}
+	c.AddNvtx(1, &wire.NvtxTimes{Ranges: []wire.NvtxRange{decode}})
+	c.AddNvtx(1, &wire.NvtxTimes{Ranges: []wire.NvtxRange{decode}})
+	c.AddNvtx(2, &wire.NvtxTimes{Ranges: []wire.NvtxRange{decode}}) // no hello: ignored
+	s := c.Snapshot(time.Now())
+	if len(s.Processes) != 1 {
+		t.Fatalf("a process with only NVTX times must be reported: %+v", s.Processes)
+	}
+	if got := s.Processes[0].NvtxSamples[Key{Labels: "decode s3 f#"}]; got.Count != 50 || got.TotalNs != 8000 {
+		t.Fatalf("nvtx sample %+v", got)
+	}
+	if s := c.Snapshot(time.Now()); len(s.Processes) != 0 {
+		t.Fatal("snapshot must reset NVTX times")
+	}
+}
+
+func TestCollectorNvtxSaturates(t *testing.T) {
+	c := New(nil)
+	c.Hello(1, &wire.Hello{PID: 1})
+	huge := wire.NvtxRange{LabelKey: "x", Ranges: 1 << 63, SelfNs: ^uint64(0)}
+	c.AddNvtx(1, &wire.NvtxTimes{Ranges: []wire.NvtxRange{huge, huge}})
+	got := c.Snapshot(time.Now()).Processes[0].NvtxSamples[Key{Labels: "x"}]
+	if got.Count != math.MaxInt64 || got.TotalNs != math.MaxInt64 {
+		t.Fatalf("want saturated counters, got %+v", got)
 	}
 }

@@ -11,6 +11,7 @@
     warpspan_python_watch;
     InitializeInjectionNvtx2;
     warpspan_nvtx_labels;
+    warpspan_nvtx_times;
   local:
     *;
 };

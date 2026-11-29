@@ -192,6 +192,7 @@ Capture library (environment of the app process, read once at CUDA initialisatio
 | `CUDA_INJECTION64_PATH` | (none) | path to `libwarpspan.so`; enables warpspan |
 | `NVTX_INJECTION64_PATH` | (none) | the same path; records NVTX ranges as labels above each kernel ([docs](https://warpspan.docs.razin.ai/docs/nvtx)) |
 | `WARPSPAN_NVTX_MAX_LABELS` | `16384` | most distinct NVTX label paths per process; past it new labels show as `(more NVTX labels)` |
+| `WARPSPAN_NVTX_MAX_CHILDREN` | `64` | labels under one NVTX range before a new one that differs from 8 siblings only in its last number gets it replaced by `#` (`decode s3 f120` → `decode s3 f#`); past 4 times this, every number |
 | `WARPSPAN_SOCKET` | `/var/run/warpspan/warpspan.sock` | agent socket; empty = don't send |
 | `WARPSPAN_DEBUG_FILE` | (none) | write kernel records as text (`-` = stderr) |
 | `WARPSPAN_QUIET` | | `1` = no log lines on stderr |

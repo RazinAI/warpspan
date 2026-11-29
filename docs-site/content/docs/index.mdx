@@ -18,6 +18,8 @@ Under the hood Pyroscope stores three profile types per process:
 | `gpu:gpu_time:nanoseconds:gpu:nanoseconds` | GPU time of that kernel, summed over the interval |
 | `gpu:kernel_launches:count:gpu:nanoseconds` | how many times it ran |
 | `gpu:span_gpu_time:nanoseconds:gpu:nanoseconds` | the per-span view, linked to spans, for **Profiles for this span** |
+| `nvtx:nvtx_time:nanoseconds:nvtx:nanoseconds` | time inside each [NVTX range](/docs/nvtx#time-in-each-range), on any thread (needs `NVTX_INJECTION64_PATH`) |
+| `nvtx:nvtx_ranges:count:nvtx:nanoseconds` | how many of those ranges ended |
 
 Each sample's stack is `cuda:<device>`, the NVTX ranges if any, then the kernel name. Samples of `span_gpu_time` carry the trace and span IDs of the span that launched the kernels.
 

@@ -20,7 +20,10 @@
 // "label path" id; a launch records that id next to the span, and the agent
 // turns the path into flame graph frames above the kernel. Interning a label
 // takes a lock and may allocate, on the app thread that pushes the range; the
-// launch path still only stores one more word.
+// launch path still only stores one more word. Each range is also timed (a
+// clock read at push and pop) and its self time added to its path's counters,
+// which the background thread sends every second: time per NVTX stage, like
+// Nsight's NVTX rows, for CPU-only stages too.
 //
 // This code runs inside other people's processes: no exceptions, no allocation
 // or locks on the launch path, no getenv() after initialisation (it races with
@@ -115,11 +118,17 @@ thread_local SpanCtx t_span{};
 // A label path is a node in a tree: (parent path, label). Node 0 is the root
 // (no open range). Nodes are interned process-wide and never freed, so a path
 // id stays valid for kernels still in flight. Labels that differ per call
-// ("infer s3 f120") make a new node each time; past max_paths new ranges are
-// not recorded (their kernels go under the enclosing range) and counted.
+// ("decode s3 f120") would make a new node each time. So once a parent has
+// max_children children, a new label under it has its last run of digits
+// replaced by '#' ("decode s3 f#") if at least kMinSimilar siblings already
+// look the same that way; past 4 x max_children, every run of digits. Labels
+// that merely contain a number ("conv2d" next to "conv3d") stay apart. Past
+// max_paths new ranges share an overflow node and are counted.
 
 constexpr uint32_t kRootPath = 0;
 constexpr uint32_t kDefaultMaxPaths = 16384;
+constexpr uint32_t kDefaultMaxChildren = 64;
+constexpr uint32_t kMinSimilar = 8;
 constexpr size_t kMaxRegistered = 4096;  // distinct registered strings and domains
 constexpr size_t kKeyPrefix = sizeof(uint32_t);
 constexpr const char *kOverflowLabel = "(more NVTX labels)";
@@ -131,6 +140,7 @@ struct LabelNode {
   uint32_t parent;
   bool overflow;  // stands for the labels that didn't fit under parent
   std::string key;
+  uint32_t children = 0;
   const char *label() const { return key.data() + kKeyPrefix; }
   size_t label_len() const { return key.size() - kKeyPrefix; }
 };
@@ -144,8 +154,19 @@ struct Labels {
   std::mutex mu;
   std::deque<LabelNode> nodes;  // index = path id
   std::unordered_map<std::string_view, uint32_t> index;
+  // Masked key (parent + label with '#' for digits) -> children of that
+  // parent that mask to it; decides when a new label gets masked.
+  std::unordered_map<std::string, uint32_t> similar;
   uint32_t max_paths = kDefaultMaxPaths + 1;  // + the root
+  uint32_t max_children = kDefaultMaxChildren;
   std::atomic<uint64_t> dropped{0};           // ranges recorded as kOverflowLabel
+
+  // Per path id: ranges popped and their self time (ns) since the last send.
+  // Sized for every node the table can hold (max_paths plus one overflow node
+  // per parent); null if the allocation failed, then ranges aren't timed.
+  uint32_t capacity = 0;
+  std::atomic<uint64_t> *ranges = nullptr;
+  std::atomic<uint64_t> *time_ns = nullptr;
 
   std::mutex reg_mu;  // registered strings and domains
   std::unordered_map<std::string, NvtxString *> registered;
@@ -157,13 +178,50 @@ struct Labels {
 std::atomic<Labels *> g_labels_ptr{nullptr};
 inline Labels *labels() { return g_labels_ptr.load(std::memory_order_acquire); }
 
+// Replaces digit runs in text with '#': only the last run, or all of them.
+// Returns the new length (never longer: a run becomes one character).
+size_t mask_digits(const char *text, size_t len, bool all, char *out) {
+  size_t last = len;  // start of the last digit run
+  for (size_t i = len; i > 0; i--) {
+    if (text[i - 1] >= '0' && text[i - 1] <= '9') {
+      last = i - 1;
+      while (last > 0 && text[last - 1] >= '0' && text[last - 1] <= '9') last--;
+      break;
+    }
+  }
+  size_t o = 0;
+  for (size_t i = 0; i < len;) {
+    const bool digit = text[i] >= '0' && text[i] <= '9';
+    if (digit && (all || i == last)) {
+      out[o++] = '#';
+      while (i < len && text[i] >= '0' && text[i] <= '9') i++;
+    } else {
+      out[o++] = text[i++];
+    }
+  }
+  return o;
+}
+
 uint32_t add_node_locked(Labels *L, uint32_t parent, bool overflow, std::string key) {
   const uint32_t id = static_cast<uint32_t>(L->nodes.size());
   L->nodes.push_back(LabelNode{parent, overflow, std::move(key)});
   const LabelNode &n = L->nodes.back();
   L->index.emplace(std::string_view(n.key), id);
+  if (id == kRootPath || overflow) return id;
+  L->nodes[parent].children++;
+  char m[kKeyPrefix + wire::kMaxLabelLen];
+  std::memcpy(m, n.key.data(), kKeyPrefix);
+  std::string last;
+  for (bool all : {false, true}) {
+    const size_t len = mask_digits(n.label(), n.label_len(), all, m + kKeyPrefix);
+    std::string masked(m, kKeyPrefix + len);
+    if (masked == n.key || masked == last) continue;  // no digits, or only one run
+    L->similar[masked]++;
+    last = std::move(masked);
+  }
   return id;
 }
+
 
 // Interns (parent, label). No thread_local buffers: this also runs from static
 // and TLS destructors at exit, after the thread's TLS objects are gone. Past
@@ -182,7 +240,26 @@ uint32_t intern_label(uint32_t parent, const char *text, size_t len) {
     std::lock_guard<std::mutex> lock(L->mu);
     auto it = L->index.find(key);
     if (it != L->index.end()) return it->second;
-    if (L->nodes.size() < L->max_paths) return add_node_locked(L, parent, false, std::string(key));
+    std::string_view use = key;
+    char mbuf[kKeyPrefix + wire::kMaxLabelLen];
+    if (const LabelNode &p = L->nodes[parent]; !p.overflow && p.children >= L->max_children) {
+      // Many labels under one parent: if this one looks like many of its
+      // siblings but for a number, the number is likely a per-call id.
+      std::memcpy(mbuf, &parent, kKeyPrefix);
+      for (bool all : {false, true}) {
+        if (all && p.children < 4 * L->max_children) break;
+        const std::string_view masked(mbuf, kKeyPrefix + mask_digits(text, len, all, mbuf + kKeyPrefix));
+        if (masked == key) break;  // no digits
+        it = L->index.find(masked);
+        if (it != L->index.end()) return it->second;
+        auto sim = L->similar.find(std::string(masked));
+        if (sim != L->similar.end() && sim->second >= kMinSimilar) {
+          use = masked;
+          break;
+        }
+      }
+    }
+    if (L->nodes.size() < L->max_paths) return add_node_locked(L, parent, false, std::string(use));
     first_overflow = L->dropped.fetch_add(1, std::memory_order_relaxed) == 0;
     if (L->nodes[parent].overflow) {
       id = parent;  // already inside an overflow node: don't nest them
@@ -233,7 +310,23 @@ std::string narrow(const wchar_t *w) {
 struct NvtxFrame {
   const void *domain;
   uint32_t path;
+  uint64_t start_ns;  // clock at push
+  uint64_t child_ns;  // time spent in ranges pushed inside this one (popped)
 };
+
+uint64_t monotonic_ns() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000u + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+// Adds one popped range to its path's counters: two relaxed atomic adds.
+void record_range(uint32_t path, uint64_t self_ns) {
+  Labels *L = labels();
+  if (path == kRootPath || !L->ranges || path >= L->capacity) return;
+  L->ranges[path].fetch_add(1, std::memory_order_relaxed);
+  L->time_ns[path].fetch_add(self_ns, std::memory_order_relaxed);
+}
 
 struct NvtxStack {
   NvtxFrame f[wire::kMaxNvtxDepth];
@@ -281,7 +374,7 @@ int nvtx_push(const void *domain, const char *text, size_t len) {
   const uint32_t parent = s.depth ? s.f[s.depth - 1].path : kRootPath;
   if (len == 0) text = "(unnamed range)", len = std::strlen(text);
   const uint32_t id = intern_label(parent, text, len);
-  s.f[s.depth++] = NvtxFrame{domain, id};
+  s.f[s.depth++] = NvtxFrame{domain, id, monotonic_ns(), 0};
   t_path = id;
   return s.depth - 1;
 }
@@ -297,6 +390,17 @@ int nvtx_pop(const void *domain) {
   int i = s.depth - 1;
   while (i >= 0 && s.f[i].domain != domain) i--;  // usually the top
   if (i < 0) return -1;
+  // Self time: the range's duration minus that of ranges nested inside it.
+  const uint64_t now = monotonic_ns();
+  const uint64_t dur = now > s.f[i].start_ns ? now - s.f[i].start_ns : 0;
+  // Popped out of order: the range above it stays open and moves to the
+  // parent, which gets its whole duration when it ends. Leave that part out
+  // here, so it's counted once.
+  uint64_t over = 0;
+  if (i + 1 < s.depth) over = std::min(dur, now > s.f[i + 1].start_ns ? now - s.f[i + 1].start_ns : 0);
+  const uint64_t inside = s.f[i].child_ns + over;
+  record_range(s.f[i].path, dur > inside ? dur - inside : 0);
+  if (i > 0) s.f[i - 1].child_ns += dur - over;
   // Ranges of other domains above the popped one get re-parented.
   for (int j = i; j + 1 < s.depth; j++) {
     const uint32_t old_parent = s.f[j].path, old_id = s.f[j + 1].path;
@@ -314,7 +418,8 @@ int nvtx_pop(const void *domain) {
       }
       id = intern_label(parent, label, len);
     }
-    s.f[j] = NvtxFrame{s.f[j + 1].domain, id};
+    s.f[j] = s.f[j + 1];  // keeps its start and child time
+    s.f[j].path = id;
   }
   s.depth--;
   t_path = s.depth ? s.f[s.depth - 1].path : kRootPath;
@@ -675,6 +780,104 @@ void add_kernel_locked(const char *name, uint64_t start, uint64_t end, uint32_t 
   g->record_count++;
 }
 
+// --- NVTX range times --------------------------------------------------------
+//
+// Every second the background thread takes the counters of each path that had
+// ranges popped and sends them as NVTX_TIMES messages. Runs off the app's
+// threads; the label lock is taken per path, never together with out_mu.
+
+struct NvtxTimesMsg {
+  Bytes strings, paths, records;
+  uint32_t string_count = 0, path_count = 0, record_count = 0;
+  std::unordered_map<const char *, uint32_t> string_index;
+  struct Taken {
+    uint32_t path;
+    uint64_t ranges, ns;
+  };
+  std::vector<Taken> taken;  // put back if the message can't be sent
+
+  size_t size() const {
+    return wire::kHeaderSize + wire::kNvtxTimesFixedSize + strings.buf.size() + paths.buf.size() + records.buf.size();
+  }
+  uint32_t add_string(const char *s, size_t len) {
+    auto it = string_index.find(s);
+    if (it != string_index.end()) return it->second;
+    strings.str16(s, len);
+    string_index.emplace(s, string_count);
+    return string_count++;
+  }
+};
+
+void put_back(Labels *L, const NvtxTimesMsg &m) {
+  for (const auto &t : m.taken) {
+    L->ranges[t.path].fetch_add(t.ranges, std::memory_order_relaxed);
+    L->time_ns[t.path].fetch_add(t.ns, std::memory_order_relaxed);
+  }
+}
+
+// Returns false if the message couldn't be sent (its counts are put back).
+bool send_nvtx_msg(Labels *L, NvtxTimesMsg &m) {
+  if (m.record_count == 0) return true;
+  Bytes msg;
+  const size_t payload_len = m.size() - wire::kHeaderSize;
+  msg.buf.reserve(m.size());
+  put_header(msg, wire::kNvtxTimes, payload_len);
+  msg.u32(m.string_count);
+  msg.u32(m.path_count);
+  msg.u32(m.record_count);
+  msg.raw(m.strings.buf.data(), m.strings.buf.size());
+  msg.raw(m.paths.buf.data(), m.paths.buf.size());
+  msg.raw(m.records.buf.data(), m.records.buf.size());
+  bool sent;
+  {
+    std::lock_guard<std::mutex> lock(g->out_mu);
+    sent = send_locked(msg, /*wait=*/true);
+  }
+  if (!sent) put_back(L, m);  // no agent or busy: try again next second
+  m = NvtxTimesMsg{};
+  return sent;
+}
+
+void send_nvtx_times() {
+  Labels *L = labels();
+  if (!L || !L->ranges || !g) return;
+  {
+    std::lock_guard<std::mutex> lock(g->out_mu);
+    if (g->fd < 0) return;  // keep counting until an agent is there
+  }
+  uint32_t n;
+  {
+    std::lock_guard<std::mutex> lock(L->mu);
+    n = static_cast<uint32_t>(std::min<size_t>(L->nodes.size(), L->capacity));
+  }
+  NvtxTimesMsg m;
+  LabelChain chain;
+  for (uint32_t id = 1; id < n; id++) {
+    // Both: a pop adds to the counters one after the other, so one can be
+    // taken without the other.
+    if (L->ranges[id].load(std::memory_order_relaxed) == 0 && L->time_ns[id].load(std::memory_order_relaxed) == 0)
+      continue;
+    label_chain(id, &chain);
+    if (chain.depth == 0) continue;
+    size_t need = wire::kNvtxRecordSize + 2 + 4 * static_cast<size_t>(chain.depth);
+    for (int i = 0; i < chain.depth; i++)
+      if (!m.string_index.count(chain.text[i])) need += 2 + chain.len[i];
+    if (m.size() + need > wire::kMaxMessage && !send_nvtx_msg(L, m)) return;  // retry next second
+    const uint64_t ranges = L->ranges[id].exchange(0, std::memory_order_relaxed);
+    const uint64_t ns = L->time_ns[id].exchange(0, std::memory_order_relaxed);
+    m.taken.push_back({id, ranges, ns});
+    uint32_t idx[wire::kMaxNvtxDepth];
+    for (int i = 0; i < chain.depth; i++) idx[i] = m.add_string(chain.text[i], chain.len[i]);
+    m.paths.u16(static_cast<uint16_t>(chain.depth));
+    for (int i = 0; i < chain.depth; i++) m.paths.u32(idx[i]);
+    m.records.u32(m.path_count++);
+    m.records.u64(ranges);
+    m.records.u64(ns);
+    m.record_count++;
+  }
+  send_nvtx_msg(L, m);
+}
+
 void debug_kernel(const char *name, uint64_t start, uint64_t end, uint32_t corr, uint32_t device,
                   const SpanCtx &span, bool linked, uint32_t path) {
   char ids[80] = "trace_id=- span_id=-";  // linked: 9 + 32 + 9 + 16 + NUL = 67 bytes
@@ -818,6 +1021,7 @@ void *flush_thread_main(void *) {
       connect_locked();
     }
     flush_activity(0);
+    send_nvtx_times();
     timespec ts{kFlushIntervalMs / 1000, (kFlushIntervalMs % 1000) * 1000000L};
     nanosleep(&ts, nullptr);
   }
@@ -852,6 +1056,7 @@ void on_exit() {
     cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
     g->disabled.store(true);
   }
+  send_nvtx_times();
   log("exiting: %llu kernels, %llu linked to spans, %llu dropped, %llu not sent (no agent)",
       static_cast<unsigned long long>(g->kernels.load()), static_cast<unsigned long long>(g->kernels_linked.load()),
       static_cast<unsigned long long>(g->dropped.load()), static_cast<unsigned long long>(g->unsent.load()));
@@ -1006,6 +1211,20 @@ WARPSPAN_EXPORT int InitializeInjectionNvtx2(NvtxGetExportTableFunc_t get_export
           long n = std::strtol(v, nullptr, 10);
           if (n > 0 && n < (1L << 24)) store->max_paths = static_cast<uint32_t>(n) + 1;  // + the root
         }
+        if (const char *v = std::getenv("WARPSPAN_NVTX_MAX_CHILDREN")) {
+          long n = std::strtol(v, nullptr, 10);
+          if (n > 0 && n < (1L << 24)) store->max_children = static_cast<uint32_t>(n);
+        }
+        // calloc: pages are only touched as paths get ids.
+        store->capacity = 2 * store->max_paths;
+        store->ranges = static_cast<std::atomic<uint64_t> *>(std::calloc(store->capacity, sizeof(std::atomic<uint64_t>)));
+        store->time_ns = static_cast<std::atomic<uint64_t> *>(std::calloc(store->capacity, sizeof(std::atomic<uint64_t>)));
+        if (!store->ranges || !store->time_ns) {
+          std::free(store->ranges);
+          std::free(store->time_ns);
+          store->ranges = store->time_ns = nullptr;
+          log("out of memory for NVTX range times; recording labels only");
+        }
         store->nodes.push_back(LabelNode{kRootPath, false, std::string(kKeyPrefix, '\0')});
         g_labels_ptr.store(store, std::memory_order_release);
         // A child forked while another thread holds a lock would block on its
@@ -1071,4 +1290,36 @@ WARPSPAN_EXPORT int warpspan_nvtx_labels(char *buf, size_t size) {
     o = std::min(size - 1, o + static_cast<size_t>(n));
   }
   return chain.depth;
+}
+
+// For tests: ranges popped and self time per label path since the last send,
+// one "outer > inner<TAB>ranges<TAB>ns" line each, written to buf. Returns
+// the number of paths, or -1 when NVTX isn't routed here or times are off.
+WARPSPAN_EXPORT int warpspan_nvtx_times(char *buf, size_t size) {
+  Labels *L = labels();
+  if (!L || !L->ranges) return -1;
+  uint32_t n;
+  {
+    std::lock_guard<std::mutex> lock(L->mu);
+    n = static_cast<uint32_t>(std::min<size_t>(L->nodes.size(), L->capacity));
+  }
+  if (buf && size) buf[0] = '\0';
+  size_t o = 0;
+  int paths = 0;
+  LabelChain chain;
+  for (uint32_t id = 1; id < n; id++) {
+    const uint64_t r = L->ranges[id].load(std::memory_order_relaxed);
+    if (r == 0) continue;
+    paths++;
+    label_chain(id, &chain);
+    for (int i = 0; buf && i <= chain.depth && o + 1 < size; i++) {
+      int w = i < chain.depth ? std::snprintf(buf + o, size - o, "%s%.*s", i ? " > " : "",
+                                              static_cast<int>(chain.len[i]), chain.text[i])
+                              : std::snprintf(buf + o, size - o, "\t%llu\t%llu\n", static_cast<unsigned long long>(r),
+                                              static_cast<unsigned long long>(L->time_ns[id].load()));
+      if (w < 0) break;
+      o = std::min(size - 1, o + static_cast<size_t>(w));
+    }
+  }
+  return paths;
 }

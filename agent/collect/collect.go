@@ -3,6 +3,7 @@
 package collect
 
 import (
+	"math"
 	"net/url"
 	"sort"
 	"strconv"
@@ -21,6 +22,9 @@ import (
 const (
 	DefaultMaxKeysPerProcess = 100_000
 	OtherKernels             = "[other kernels]"
+	// OtherNvtx collects NVTX range times past the same cap. The capture
+	// library already bounds label paths, so it shouldn't be needed.
+	OtherNvtx = "[other NVTX ranges]"
 )
 
 // Attr is one resource attribute.
@@ -85,6 +89,10 @@ type ProcessSnapshot struct {
 	// SpanSamples is the per-span view, filled by agent/group from the
 	// span-linked Samples; the Collector leaves it empty.
 	SpanSamples map[Key]Stat
+	// NvtxSamples is the time spent inside NVTX ranges (on CPU threads,
+	// whatever they did): Key.Labels is the path, the other fields are zero;
+	// Stat.Count is ranges ended, Stat.TotalNs their self time.
+	NvtxSamples map[Key]Stat
 	// Closed is set on the last snapshot of a process that disconnected.
 	Closed   bool
 	Dropped  uint64 // records the capture library lost during the interval
@@ -183,6 +191,38 @@ func (c *Collector) Add(id uint64, k *wire.Kernels) {
 	}
 }
 
+// AddNvtx records NVTX range times for a connection registered with Hello.
+func (c *Collector) AddNvtx(id uint64, t *wire.NvtxTimes) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ps := c.procs[id]
+	if ps == nil {
+		return
+	}
+	if ps.snap.NvtxSamples == nil {
+		ps.snap.NvtxSamples = map[Key]Stat{}
+	}
+	for _, r := range t.Ranges {
+		key := Key{Labels: r.LabelKey}
+		st, ok := ps.snap.NvtxSamples[key]
+		if !ok && len(ps.snap.NvtxSamples) >= c.maxKeys {
+			key = Key{Labels: OtherNvtx}
+			st = ps.snap.NvtxSamples[key]
+		}
+		st.Count = addSat(st.Count, r.Ranges)
+		st.TotalNs = addSat(st.TotalNs, r.SelfNs)
+		ps.snap.NvtxSamples[key] = st
+	}
+}
+
+// addSat adds a peer-supplied counter without wrapping past math.MaxInt64.
+func addSat(a int64, b uint64) int64 {
+	if b > uint64(math.MaxInt64-a) {
+		return math.MaxInt64
+	}
+	return a + int64(b)
+}
+
 // Close marks a connection as gone; it is removed after the next Snapshot.
 func (c *Collector) Close(id uint64) {
 	c.mu.Lock()
@@ -208,7 +248,7 @@ func (c *Collector) Snapshot(now time.Time) *Snapshot {
 			ps.snap.Dropped = ps.droppedTotal - ps.droppedBase
 		}
 		ps.snap.Closed = ps.closed
-		if len(ps.snap.Samples) > 0 || ps.snap.Dropped > 0 || ps.closed {
+		if len(ps.snap.Samples) > 0 || len(ps.snap.NvtxSamples) > 0 || ps.snap.Dropped > 0 || ps.closed {
 			s.Processes = append(s.Processes, ps.snap)
 		}
 		ps.snap = ProcessSnapshot{Process: ps.snap.Process, Samples: map[Key]Stat{}}

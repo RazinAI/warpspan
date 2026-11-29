@@ -54,6 +54,8 @@ NVTX_TEST_ENV = NVTX_INJECTION64_PATH=$(CURDIR)/libwarpspan.so NVTX_TEST_MODULE=
 test: libwarpspan.so test/nvtx_test test/nvtx_module.so
 	$(NVTX_TEST_ENV) ./test/nvtx_test
 	$(NVTX_TEST_ENV) WARPSPAN_NVTX_MAX_LABELS=2 ./test/nvtx_test cap
+	$(NVTX_TEST_ENV) WARPSPAN_NVTX_MAX_CHILDREN=3 ./test/nvtx_test mask
+	$(NVTX_TEST_ENV) ./test/nvtx_test times
 
 clean:
 	rm -f libwarpspan.so test/nvtx_test test/nvtx_module.so

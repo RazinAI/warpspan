@@ -97,6 +97,7 @@ func (s *Server) handle(ctx context.Context, id uint64, conn *net.UnixConn) {
 	log := s.Log.With("conn", id)
 	buf := make([]byte, wire.MaxMessage+1) // one extra byte so oversized messages fail Decode
 	var proc *collect.Process
+	warnedUnknown := false
 	defer func() {
 		s.Collector.Close(id)
 		if proc != nil {
@@ -114,6 +115,13 @@ func (s *Server) handle(ctx context.Context, id uint64, conn *net.UnixConn) {
 			return
 		}
 		msg, err := wire.Decode(buf[:n])
+		if errors.Is(err, wire.ErrUnknownType) {
+			if !warnedUnknown {
+				log.Warn("skipping messages of a type this agent doesn't know (newer capture library?)", "err", err)
+				warnedUnknown = true
+			}
+			continue
+		}
 		if err != nil {
 			log.Warn("bad message; closing connection", "err", err)
 			return
@@ -132,6 +140,12 @@ func (s *Server) handle(ctx context.Context, id uint64, conn *net.UnixConn) {
 				return
 			}
 			s.Collector.Add(id, m)
+		case *wire.NvtxTimes:
+			if proc == nil {
+				log.Warn("NVTX times before hello; closing connection")
+				return
+			}
+			s.Collector.AddNvtx(id, m)
 		}
 	}
 }

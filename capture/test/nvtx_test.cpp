@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <thread>
 
 using labels_fn = int (*)(char *, size_t);
@@ -76,6 +77,119 @@ int main(int argc, char **argv) {
     nvtxRangePop();
     expect("cap: empty", "", 0);
     std::printf(g_failures ? "nvtx cap test FAILED\n" : "nvtx cap test ok\n");
+    return g_failures ? 1 : 0;
+  }
+
+  if (argc > 1 && std::strcmp(argv[1], "mask") == 0) {
+    // WARPSPAN_NVTX_MAX_CHILDREN=3: once a parent has 3 children, a new label
+    // loses its last number if 8 siblings look the same that way; once it has
+    // 12, all its numbers. Labels that only contain a number stay apart.
+    const char *steps[][2] = {
+        {"a s1 f1", "a s1 f1"}, {"a s1 f2", "a s1 f2"}, {"a s1 f3", "a s1 f3"}, {"a s1 f4", "a s1 f4"},
+        {"a s1 f5", "a s1 f5"}, {"a s1 f6", "a s1 f6"}, {"a s1 f7", "a s1 f7"}, {"a s1 f8", "a s1 f8"},
+        {"a s1 f9", "a s1 f#"},     // 8 siblings mask to "a s1 f#"
+        {"a s2 f10", "a s2 f10"},   // no sibling looks like "a s2 f#" yet
+        {"conv2d", "conv2d"},       {"conv3d", "conv3d"},  // one look-alike only
+        {"a s3 f11", "a s# f#"},    // 12 children: all numbers
+        {"a s4 f12", "a s# f#"},    {"a s1 f99", "a s1 f#"}, {"a s1 f2", "a s1 f2"},  // existing nodes
+    };
+    for (const auto &st : steps) {
+      nvtxRangePushA(st[0]);
+      char want[64];
+      std::snprintf(want, sizeof want, "outer > %s", st[1]);
+      expect(st[0], want, 2);
+      nvtxRangePop();
+    }
+    std::printf(g_failures ? "nvtx mask test FAILED\n" : "nvtx mask test ok\n");
+    return g_failures ? 1 : 0;
+  }
+
+  if (argc > 1 && std::strcmp(argv[1], "times") == 0) {
+    auto times = reinterpret_cast<int (*)(char *, size_t)>(dlsym(h, "warpspan_nvtx_times"));
+    if (!times) {
+      std::fprintf(stderr, "FAIL: warpspan_nvtx_times not found\n");
+      return 1;
+    }
+    auto sleep_ms = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+    using clock = std::chrono::steady_clock;
+    auto ns_since = [](clock::time_point t) {
+      return static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t).count());
+    };
+    unsigned long long wall = 0, inner_wall = 0;  // measured around the ranges
+    for (int i = 0; i < 2; i++) {
+      const auto t0 = clock::now();
+      nvtxRangePushA("stage");
+      sleep_ms(20);
+      const auto t1 = clock::now();
+      nvtxRangePushA("inner");
+      sleep_ms(10);
+      nvtxRangePop();
+      inner_wall += ns_since(t1);
+      nvtxRangePop();
+      wall += ns_since(t0);
+    }
+    char buf[1024];
+    int n = times(buf, sizeof buf);
+    // Paths with popped ranges: outer > stage and outer > stage > inner ("outer" is still open).
+    unsigned long long stage_r = 0, stage_ns = 0, inner_r = 0, inner_ns = 0;
+    for (char *line = std::strtok(buf, "\n"); line; line = std::strtok(nullptr, "\n")) {
+      char path[256];
+      unsigned long long r, ns;
+      if (std::sscanf(line, "%255[^\t]\t%llu\t%llu", path, &r, &ns) != 3) continue;
+      if (std::strcmp(path, "outer > stage") == 0) stage_r = r, stage_ns = ns;
+      if (std::strcmp(path, "outer > stage > inner") == 0) inner_r = r, inner_ns = ns;
+    }
+    const unsigned long long ms = 1000000;
+    if (n != 2 || stage_r != 2 || inner_r != 2) {
+      std::fprintf(stderr, "FAIL times: %d paths, stage %llu ranges, inner %llu ranges\n", n, stage_r, inner_r);
+      g_failures++;
+    }
+    // Self time: stage excludes inner. Sleeps never return early, and the
+    // library's clock reads happen inside the times measured here, so this
+    // holds however slow the machine is.
+    if (stage_ns < 40 * ms || inner_ns < 20 * ms || inner_ns > inner_wall || stage_ns + inner_ns > wall) {
+      std::fprintf(stderr, "FAIL times: stage self %llu ns, inner %llu ns (measured: %llu total, %llu inner)\n",
+                   stage_ns, inner_ns, wall, inner_wall);
+      g_failures++;
+    }
+
+    // Out of order: B (another domain) ends while C, pushed inside it, is
+    // still open. Real self times: A 20 ms, B 10 ms, C 20 ms; none counted twice.
+    nvtxDomainHandle_t dom = nvtxDomainCreateA("other");
+    nvtxEventAttributes_t b{};
+    b.version = NVTX_VERSION;
+    b.size = NVTX_EVENT_ATTRIB_STRUCT_SIZE;
+    b.messageType = NVTX_MESSAGE_TYPE_ASCII;
+    b.message.ascii = "B";
+    const auto t0 = clock::now();
+    nvtxRangePushA("A");
+    sleep_ms(10);
+    nvtxDomainRangePushEx(dom, &b);
+    sleep_ms(10);
+    nvtxRangePushA("C");
+    sleep_ms(10);
+    nvtxDomainRangePop(dom);
+    sleep_ms(10);
+    nvtxRangePop();  // C
+    sleep_ms(10);
+    nvtxRangePop();  // A
+    const unsigned long long ooo_wall = ns_since(t0);
+    times(buf, sizeof buf);
+    unsigned long long a = 0, bb = 0, c = 0;
+    for (char *line = std::strtok(buf, "\n"); line; line = std::strtok(nullptr, "\n")) {
+      char path[256];
+      unsigned long long r, ns;
+      if (std::sscanf(line, "%255[^\t]\t%llu\t%llu", path, &r, &ns) != 3) continue;
+      if (std::strcmp(path, "outer > A") == 0) a = ns;
+      if (std::strcmp(path, "outer > A > B") == 0) bb = ns;
+      if (std::strcmp(path, "outer > A > C") == 0) c = ns;
+    }
+    if (a < 20 * ms || bb < 10 * ms || c < 20 * ms || a + bb + c > ooo_wall) {
+      std::fprintf(stderr, "FAIL out-of-order times: A %llu, B %llu, C %llu ns (measured total %llu)\n", a, bb, c,
+                   ooo_wall);
+      g_failures++;
+    }
+    std::printf(g_failures ? "nvtx times test FAILED\n" : "nvtx times test ok\n");
     return g_failures ? 1 : 0;
   }
 

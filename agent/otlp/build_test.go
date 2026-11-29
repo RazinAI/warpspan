@@ -299,3 +299,47 @@ func TestBuildRequestsChunks(t *testing.T) {
 		t.Fatalf("requests hold %d samples, want %d", total, n+1)
 	}
 }
+
+// NVTX range times become their own profile type: stacks of NVTX ranges only.
+func TestBuildNvtxTimes(t *testing.T) {
+	start := time.Unix(1700000000, 0)
+	s := &collect.Snapshot{Start: start, End: start.Add(time.Second), Processes: []collect.ProcessSnapshot{{
+		Process: &collect.Process{PID: 1, Resource: []collect.Attr{{Key: "service.name", Value: "argus"}}},
+		NvtxSamples: map[collect.Key]collect.Stat{
+			{Labels: "decode s3 f#"}:                                   {Count: 25, TotalNs: 4000},
+			{Labels: "infer batch n=8" + collect.LabelSep + "enqueue"}: {Count: 3, TotalNs: 900},
+		},
+	}}}
+	reqs := BuildRequests(s, Options{})
+	if len(reqs) != 1 {
+		t.Fatalf("got %d requests", len(reqs))
+	}
+	d := reqs[0].Dictionary
+	profiles := reqs[0].ResourceProfiles[0].ScopeProfiles[0].Profiles
+	if len(profiles) != 2 {
+		t.Fatalf("want nvtx_time and nvtx_ranges, got %d profiles", len(profiles))
+	}
+	byType := map[string]map[string]int64{}
+	for _, p := range profiles {
+		typ := d.StringTable[p.PeriodType.TypeStrindex] + ":" + d.StringTable[p.SampleType.TypeStrindex]
+		byType[typ] = map[string]int64{}
+		for _, smp := range p.Samples {
+			var frames []string
+			for _, li := range d.StackTable[smp.StackIndex].LocationIndices {
+				frames = append(frames, d.StringTable[d.FunctionTable[d.LocationTable[li].Lines[0].FunctionIndex].NameStrindex])
+			}
+			byType[typ][strings.Join(frames, "|")] = smp.Values[0]
+		}
+	}
+	want := map[string]map[string]int64{
+		"nvtx:nvtx_time":   {"decode s3 f#": 4000, "enqueue|infer batch n=8": 900},
+		"nvtx:nvtx_ranges": {"decode s3 f#": 25, "enqueue|infer batch n=8": 3},
+	}
+	for typ, w := range want {
+		for stack, v := range w {
+			if byType[typ][stack] != v {
+				t.Fatalf("%s %s = %d, want %d (all: %v)", typ, stack, byType[typ][stack], v, byType)
+			}
+		}
+	}
+}

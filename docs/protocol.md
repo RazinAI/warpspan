@@ -20,7 +20,7 @@ Source of truth: `capture/protocol.h` (C++) and `agent/wire` (Go). Change both t
 |---|---|---|
 | 0 | u32 | magic `0x4E505357` (`"WSPN"`) |
 | 4 | u16 | version (`2`; the agent also accepts `1`, from older libraries) |
-| 6 | u16 | type: `1` = Hello, `2` = Kernels |
+| 6 | u16 | type: `1` = Hello, `2` = Kernels, `3` = NvtxTimes |
 | 8 | u32 | payload length (bytes after the header) |
 | 12 | u32 | pid of the sending process (in its own pid namespace) |
 
@@ -69,6 +69,31 @@ Version 1 (libraries before NVTX labels) has no `path_count`, no paths, and
 
 Timestamps are CUPTI's. On the test machine (CUDA 13.4, Linux) they matched
 Unix-epoch nanoseconds, but this has not been verified across driver versions.
+
+## NvtxTimes (type 3)
+
+Time spent inside NVTX ranges, sent about once a second by the library's
+background thread for the label paths that had ranges end since the last
+message. Strings and paths as in Kernels.
+
+```
+u32 string_count
+u32 path_count
+u32 record_count
+string_count × str16
+path_count × (u16 depth, depth × u32 string_index)
+record_count × 20-byte record: u32 path_index | u64 ranges | u64 self_ns
+```
+
+`ranges` is how many ranges of that path ended; `self_ns` is their total
+duration minus the time spent in ranges nested inside them on the same thread
+(wall time on the CPU thread, whatever it did). Ranges still open are counted
+when they end. If a message can't be sent, the library adds its counts back
+and sends them a second later (at exit they are lost).
+
+Agents before this message type close the connection on it, and the library
+then reconnects every 2 s and loses kernels in between: upgrade the agent
+before the library. Agents since skip message types they don't know.
 
 ## Trust model
 

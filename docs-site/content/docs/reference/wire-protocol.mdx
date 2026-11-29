@@ -19,7 +19,7 @@ Every message starts with 16 bytes:
 | --- | --- | --- |
 | 0 | u32 | magic `0x4E505357` (`"WSPN"`) |
 | 4 | u16 | version, `2` (the agent also accepts `1`, from older libraries) |
-| 6 | u16 | type: `1` Hello, `2` Kernels |
+| 6 | u16 | type: `1` Hello, `2` Kernels, `3` NvtxTimes |
 | 8 | u32 | payload length after the header |
 | 12 | u32 | pid of the sender, in its own pid namespace |
 
@@ -61,6 +61,23 @@ record_count × 52-byte record
 Version 1 messages have no `path_count`, no paths and 48-byte records without the path index.
 
 A message with bytes left after the last record is rejected. Timestamps are CUPTI's; on the test machine they matched Unix-epoch nanoseconds, which hasn't been checked on other drivers.
+
+## NvtxTimes
+
+Time spent inside NVTX ranges, sent about once a second for the label paths that had ranges end since the last message. Strings and paths work as in Kernels.
+
+```
+u32 string_count
+u32 path_count
+u32 record_count
+string_count × str16
+path_count × (u16 depth, depth × u32 string index)
+record_count × 20-byte record: u32 path index | u64 ranges | u64 self_ns
+```
+
+`ranges` is how many ranges of that path ended, and `self_ns` is their total duration minus the time spent in ranges nested inside them on the same thread. It is wall time on the CPU thread, whatever the thread did. Ranges still open are counted when they end. If a message can't be sent, the library keeps the counts and sends them a second later; at exit there is no later, and they are lost.
+
+Older agents close the connection on this message type, and the library then reconnects every 2 seconds and loses kernels in between: upgrade the agent before the library. Agents from this version on skip types they don't know.
 
 ## Trust
 

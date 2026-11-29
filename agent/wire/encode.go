@@ -120,3 +120,37 @@ func EncodeKernelsV1(k *Kernels) []byte {
 	}
 	return append(headerV(1, TypeKernels, k.PID, len(p)), p...)
 }
+
+// EncodeNvtxTimes encodes an NvtxTimes message, one path per range.
+func EncodeNvtxTimes(t *NvtxTimes) []byte {
+	strIndex := map[string]uint32{}
+	var strs []string
+	paths := make([][]uint32, len(t.Ranges))
+	for i, r := range t.Ranges {
+		for _, l := range r.Labels {
+			if _, ok := strIndex[l]; !ok {
+				strIndex[l] = uint32(len(strs))
+				strs = append(strs, l)
+			}
+			paths[i] = append(paths[i], strIndex[l])
+		}
+	}
+	p := le.AppendUint32(nil, uint32(len(strs)))
+	p = le.AppendUint32(p, uint32(len(paths)))
+	p = le.AppendUint32(p, uint32(len(t.Ranges)))
+	for _, s := range strs {
+		p = appendStr16(p, s)
+	}
+	for _, path := range paths {
+		p = le.AppendUint16(p, uint16(len(path)))
+		for _, i := range path {
+			p = le.AppendUint32(p, i)
+		}
+	}
+	for i, r := range t.Ranges {
+		p = le.AppendUint32(p, uint32(i))
+		p = le.AppendUint64(p, r.Ranges)
+		p = le.AppendUint64(p, r.SelfNs)
+	}
+	return append(header(TypeNvtxTimes, t.PID, len(p)), p...)
+}

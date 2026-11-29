@@ -14,6 +14,10 @@
 //	                          the per-span view agent/group builds, with sample links
 //	sample stack (leaf first): [kernel name, NVTX ranges innermost first..., "cuda:<device>"]
 //	sample link:  trace_id + span_id of the span that launched the kernel
+//	profile "nvtx_time"       sample type nvtx_time/nanoseconds, period type nvtx/nanoseconds:
+//	                          self time inside NVTX ranges (CPU threads), from NvtxSamples,
+//	                          stack = the NVTX ranges, innermost first
+//	profile "nvtx_ranges"     sample type nvtx_ranges/count: ranges ended
 //
 // Pyroscope names the profile after the period type ("gpu") and turns each
 // sample link into span_id / trace_id labels, which is what Grafana's
@@ -46,6 +50,12 @@ const (
 	// "Profiles for this span" should query. Profile type ID
 	// gpu:span_gpu_time:nanoseconds:gpu:nanoseconds.
 	SpanTimeSampleType = "span_gpu_time"
+
+	// NVTX range times: nvtx:nvtx_time:nanoseconds:nvtx:nanoseconds and
+	// nvtx:nvtx_ranges:count:nvtx:nanoseconds.
+	NvtxPeriodType      = "nvtx"
+	NvtxTimeSampleType  = "nvtx_time"
+	NvtxCountSampleType = "nvtx_ranges"
 )
 
 // MaxSamplesPerProfile bounds the samples in one profile message. Pyroscope's
@@ -64,8 +74,8 @@ func BuildRequests(s *collect.Snapshot, opts Options) []*collectorpb.ExportProfi
 	for _, ps := range s.Processes {
 		for _, view := range []struct {
 			samples map[collect.Key]collect.Stat
-			span    bool
-		}{{ps.Samples, false}, {ps.SpanSamples, true}} {
+			kind    int
+		}{{ps.Samples, viewService}, {ps.SpanSamples, viewSpan}, {ps.NvtxSamples, viewNvtx}} {
 			keys := make([]collect.Key, 0, len(view.samples))
 			for k := range view.samples {
 				keys = append(keys, k)
@@ -78,10 +88,13 @@ func BuildRequests(s *collect.Snapshot, opts Options) []*collectorpb.ExportProfi
 				for _, k := range keys[lo:hi] {
 					part[k] = view.samples[k]
 				}
-				if view.span {
-					chunk.SpanSamples = part
-				} else {
+				switch view.kind {
+				case viewService:
 					chunk.Samples = part
+				case viewSpan:
+					chunk.SpanSamples = part
+				case viewNvtx:
+					chunk.NvtxSamples = part
 				}
 				one := &collect.Snapshot{Start: s.Start, End: s.End, Processes: []collect.ProcessSnapshot{chunk}}
 				if req := Build(one, opts); req != nil {
@@ -92,6 +105,12 @@ func BuildRequests(s *collect.Snapshot, opts Options) []*collectorpb.ExportProfi
 	}
 	return reqs
 }
+
+const (
+	viewService = iota
+	viewSpan
+	viewNvtx
+)
 
 // Options control how profiles are built.
 type Options struct {
@@ -108,13 +127,19 @@ func Build(s *collect.Snapshot, opts Options) *collectorpb.ExportProfilesService
 	frames := map[string]string{} // kernel name -> frame; many samples share a kernel
 
 	for _, ps := range s.Processes {
+		total := func(st collect.Stat) int64 { return st.TotalNs }
+		count := func(st collect.Stat) int64 { return st.Count }
 		profiles := d.profiles(ps.Samples, frames, []valueType{
-			{TimeSampleType, "nanoseconds", func(st collect.Stat) int64 { return st.TotalNs }},
-			{CountSampleType, "count", func(st collect.Stat) int64 { return st.Count }},
-		}, start, duration)
+			{TimeSampleType, "nanoseconds", PeriodType, total},
+			{CountSampleType, "count", PeriodType, count},
+		}, false, start, duration)
 		profiles = append(profiles, d.profiles(ps.SpanSamples, frames, []valueType{
-			{SpanTimeSampleType, "nanoseconds", func(st collect.Stat) int64 { return st.TotalNs }},
-		}, start, duration)...)
+			{SpanTimeSampleType, "nanoseconds", PeriodType, total},
+		}, false, start, duration)...)
+		profiles = append(profiles, d.profiles(ps.NvtxSamples, frames, []valueType{
+			{NvtxTimeSampleType, "nanoseconds", NvtxPeriodType, total},
+			{NvtxCountSampleType, "count", NvtxPeriodType, count},
+		}, true, start, duration)...)
 		if len(profiles) == 0 {
 			continue
 		}
@@ -141,17 +166,18 @@ func Build(s *collect.Snapshot, opts Options) *collectorpb.ExportProfilesService
 }
 
 type valueType struct {
-	sampleType, unit string
-	value            func(collect.Stat) int64
+	sampleType, unit, periodType string
+	value                        func(collect.Stat) int64
 }
 
 // profiles builds one profile per value type from samples, split so none has
 // more than MaxSamplesPerProfile samples: Pyroscope rejects a whole profile
 // above max_profile_stacktrace_samples (16000 by default). Chunks follow key
 // order, so one span can span two profiles; that relies on Pyroscope merging
-// profiles of the same series and time.
+// profiles of the same series and time. nvtx samples have only labels: their
+// stack is the NVTX ranges, without kernel or device frames.
 func (d *dict) profiles(samples map[collect.Key]collect.Stat, frames map[string]string, types []valueType,
-	start, duration uint64) []*profilespb.Profile {
+	nvtx bool, start, duration uint64) []*profilespb.Profile {
 	if len(samples) == 0 {
 		return nil
 	}
@@ -166,23 +192,27 @@ func (d *dict) profiles(samples map[collect.Key]collect.Stat, frames map[string]
 		if i%MaxSamplesPerProfile == 0 {
 			cur = make([]*profilespb.Profile, len(types))
 			for t, vt := range types {
-				cur[t] = d.newProfile(vt.sampleType, vt.unit, start, duration)
+				cur[t] = d.newProfile(vt.sampleType, vt.unit, vt.periodType, start, duration)
 			}
 			out = append(out, cur...)
 		}
 		st := samples[k]
-		frame, ok := frames[k.Name]
-		if !ok {
-			frame = kernelFrame(k.Name)
-			frames[k.Name] = frame
-		}
 		labels := k.LabelList()
 		stackFrames := make([]string, 0, len(labels)+2)
-		stackFrames = append(stackFrames, frame)
+		if !nvtx {
+			frame, ok := frames[k.Name]
+			if !ok {
+				frame = kernelFrame(k.Name)
+				frames[k.Name] = frame
+			}
+			stackFrames = append(stackFrames, frame)
+		}
 		for j := len(labels) - 1; j >= 0; j-- {
 			stackFrames = append(stackFrames, labels[j])
 		}
-		stackFrames = append(stackFrames, fmt.Sprintf("cuda:%d", k.Device))
+		if !nvtx {
+			stackFrames = append(stackFrames, fmt.Sprintf("cuda:%d", k.Device))
+		}
 		stack := d.stack(stackFrames)
 		var link int32
 		if k.Linked() {
@@ -300,12 +330,12 @@ func (d *dict) link(trace [16]byte, span [8]byte) int32 {
 	return i
 }
 
-func (d *dict) newProfile(sampleType, unit string, start, duration uint64) *profilespb.Profile {
+func (d *dict) newProfile(sampleType, unit, periodType string, start, duration uint64) *profilespb.Profile {
 	id := make([]byte, 16)
 	_, _ = rand.Read(id)
 	return &profilespb.Profile{
 		SampleType:   &profilespb.ValueType{TypeStrindex: d.str(sampleType), UnitStrindex: d.str(unit)},
-		PeriodType:   &profilespb.ValueType{TypeStrindex: d.str(PeriodType), UnitStrindex: d.str("nanoseconds")},
+		PeriodType:   &profilespb.ValueType{TypeStrindex: d.str(periodType), UnitStrindex: d.str("nanoseconds")},
 		Period:       1,
 		TimeUnixNano: start,
 		DurationNano: duration,

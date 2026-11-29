@@ -2,6 +2,7 @@ package wire
 
 import (
 	"encoding/binary"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -89,6 +90,40 @@ func TestVersion1(t *testing.T) {
 }
 
 // The record size must match capture/protocol.h.
+func TestNvtxTimes(t *testing.T) {
+	in := &NvtxTimes{PID: 9, Ranges: []NvtxRange{
+		{Labels: []string{"decode s3 f#"}, Ranges: 25, SelfNs: 4_000_000},
+		{Labels: []string{"infer batch n=8", "enqueue"}, Ranges: 3, SelfNs: 900},
+	}}
+	got, err := Decode(EncodeNvtxTimes(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range in.Ranges {
+		in.Ranges[i].LabelKey = strings.Join(in.Ranges[i].Labels, LabelSep)
+	}
+	if !reflect.DeepEqual(got, in) {
+		t.Fatalf("got %+v want %+v", got, in)
+	}
+	one := EncodeNvtxTimes(&NvtxTimes{Ranges: []NvtxRange{{Labels: []string{"x"}}}})
+	if want := HeaderSize + NvtxTimesFixedSize + 3 + 6 + NvtxRecordSize; len(one) != want {
+		t.Fatalf("encoded size %d, want %d", len(one), want)
+	}
+	bad := append([]byte(nil), one...)
+	binary.LittleEndian.PutUint32(bad[len(bad)-NvtxRecordSize:], 1) // path index
+	if _, err := Decode(bad); err == nil {
+		t.Fatal("path index out of range: expected error")
+	}
+}
+
+func TestUnknownType(t *testing.T) {
+	m := EncodeHello(&Hello{})
+	binary.LittleEndian.PutUint16(m[6:], 99)
+	if _, err := Decode(m); !errors.Is(err, ErrUnknownType) {
+		t.Fatalf("got %v, want ErrUnknownType", err)
+	}
+}
+
 func TestRecordSize(t *testing.T) {
 	one := EncodeKernels(&Kernels{Records: []Kernel{{Name: ""}}})
 	if want := HeaderSize + KernelsFixedSize + 2 + KernelRecordSize; len(one) != want {
@@ -141,6 +176,8 @@ func TestDecodeErrors(t *testing.T) {
 		{"label index out of range", setU32(withPath, pathOff+2, 5)},
 		{"path depth zero", setU16(withPath, pathOff, 0)},
 		{"path depth too large", setU16(withPath, pathOff, MaxNvtxDepth+1)},
+		{"empty label", EncodeKernels(&Kernels{Records: []Kernel{{Name: "k", Labels: []string{""}}}})},
+		{"label with NUL", EncodeKernels(&Kernels{Records: []Kernel{{Name: "k", Labels: []string{"a\x00b"}}}})},
 		{"label too long", EncodeKernels(&Kernels{Records: []Kernel{{Name: "k", Labels: []string{strings.Repeat("l", MaxLabelLen+1)}}}})},
 	}
 	for _, tt := range tests {
@@ -157,6 +194,7 @@ func FuzzDecode(f *testing.F) {
 	f.Add(EncodeKernels(&Kernels{Records: []Kernel{{Name: "k", SpanID: [8]byte{1}}}}))
 	f.Add(EncodeKernels(&Kernels{Records: []Kernel{{Name: "k", Labels: []string{"a", "b"}}}}))
 	f.Add(EncodeKernelsV1(&Kernels{Records: []Kernel{{Name: "k"}}}))
+	f.Add(EncodeNvtxTimes(&NvtxTimes{Ranges: []NvtxRange{{Labels: []string{"a"}, Ranges: 1, SelfNs: 2}}}))
 	f.Fuzz(func(t *testing.T, msg []byte) {
 		_, _ = Decode(msg) // must not panic or allocate unboundedly
 	})

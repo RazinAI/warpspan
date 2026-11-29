@@ -21,6 +21,8 @@ const (
 	KernelRecordSizeV1        = 48
 	KernelsFixedSize          = 20
 	KernelRecordSize          = 52
+	NvtxTimesFixedSize        = 12
+	NvtxRecordSize            = 20
 	NoPath             uint32 = 0xFFFFFFFF // record launched outside any NVTX range
 	MaxMessage                = 60 * 1024
 	MaxNameLen                = 2048 // the capture library truncates kernel names to this
@@ -34,9 +36,14 @@ const LabelSep = "\x00"
 
 // Message types.
 const (
-	TypeHello   uint16 = 1
-	TypeKernels uint16 = 2
+	TypeHello     uint16 = 1
+	TypeKernels   uint16 = 2
+	TypeNvtxTimes uint16 = 3
 )
+
+// ErrUnknownType is returned for a message type this agent doesn't know, from
+// a newer capture library. The message can be skipped.
+var ErrUnknownType = errors.New("wire: unknown message type")
 
 // KV is one process metadata entry from a Hello message.
 type KV struct {
@@ -77,12 +84,26 @@ type Kernels struct {
 	Records      []Kernel
 }
 
+// NvtxRange is the time a process spent inside one NVTX label path.
+type NvtxRange struct {
+	Labels   []string // outermost first
+	LabelKey string   // Labels joined with LabelSep
+	Ranges   uint64   // ranges of this path that ended since the last message
+	SelfNs   uint64   // their time minus the time of ranges nested inside them
+}
+
+// NvtxTimes is a batch of NVTX range times.
+type NvtxTimes struct {
+	PID    uint32
+	Ranges []NvtxRange
+}
+
 var le = binary.LittleEndian
 
 // ErrShort is returned when a message ends before its declared contents.
 var ErrShort = errors.New("wire: message too short")
 
-// Decode parses one message. It returns *Hello or *Kernels.
+// Decode parses one message. It returns *Hello, *Kernels or *NvtxTimes.
 func Decode(msg []byte) (any, error) {
 	if len(msg) > MaxMessage {
 		return nil, fmt.Errorf("wire: message of %d bytes exceeds %d", len(msg), MaxMessage)
@@ -112,8 +133,10 @@ func Decode(msg []byte) (any, error) {
 		m, err = decodeHello(&r, pid)
 	case TypeKernels:
 		m, err = decodeKernels(&r, pid, version)
+	case TypeNvtxTimes:
+		m, err = decodeNvtxTimes(&r, pid)
 	default:
-		return nil, fmt.Errorf("wire: unknown message type %d", typ)
+		return nil, fmt.Errorf("%w %d", ErrUnknownType, typ)
 	}
 	if err == nil && len(r.b) != 0 {
 		return nil, fmt.Errorf("wire: %d trailing bytes", len(r.b))
@@ -154,36 +177,9 @@ func decodeKernels(r *reader, pid uint32, version uint16) (*Kernels, error) {
 	if nstrings*2+npaths*2+nrecords*recordSize > len(r.b) {
 		return nil, ErrShort
 	}
-	strs := make([]string, 0, nstrings)
-	for i := 0; i < nstrings && r.err == nil; i++ {
-		s := r.str16()
-		if len(s) > MaxNameLen {
-			return nil, fmt.Errorf("wire: string of %d bytes exceeds %d", len(s), MaxNameLen)
-		}
-		strs = append(strs, s)
-	}
-	paths := make([][]string, 0, npaths)
-	pathKeys := make([]string, 0, npaths)
-	for i := 0; i < npaths && r.err == nil; i++ {
-		depth := int(r.u16())
-		if depth == 0 || depth > MaxNvtxDepth {
-			return nil, fmt.Errorf("wire: NVTX path depth %d out of range", depth)
-		}
-		p := make([]string, 0, depth)
-		for j := 0; j < depth && r.err == nil; j++ {
-			idx := int(r.u32())
-			if r.err == nil && idx >= len(strs) {
-				return nil, fmt.Errorf("wire: label index %d out of range (%d strings)", idx, len(strs))
-			}
-			if r.err == nil {
-				if len(strs[idx]) > MaxLabelLen {
-					return nil, fmt.Errorf("wire: NVTX label of %d bytes exceeds %d", len(strs[idx]), MaxLabelLen)
-				}
-				p = append(p, strs[idx])
-			}
-		}
-		paths = append(paths, p)
-		pathKeys = append(pathKeys, strings.Join(p, LabelSep))
+	strs, paths, pathKeys, err := decodeTables(r, nstrings, npaths)
+	if err != nil {
+		return nil, err
 	}
 	k.Records = make([]Kernel, 0, nrecords)
 	for i := 0; i < nrecords && r.err == nil; i++ {
@@ -215,6 +211,75 @@ func decodeKernels(r *reader, pid uint32, version uint16) (*Kernels, error) {
 		k.Records = append(k.Records, rec)
 	}
 	return k, r.err
+}
+
+func decodeNvtxTimes(r *reader, pid uint32) (*NvtxTimes, error) {
+	nstrings, npaths, nrecords := int(r.u32()), int(r.u32()), int(r.u32())
+	if r.err != nil {
+		return nil, r.err
+	}
+	if nstrings*2+npaths*2+nrecords*NvtxRecordSize > len(r.b) {
+		return nil, ErrShort
+	}
+	_, paths, pathKeys, err := decodeTables(r, nstrings, npaths)
+	if err != nil {
+		return nil, err
+	}
+	t := &NvtxTimes{PID: pid, Ranges: make([]NvtxRange, 0, nrecords)}
+	for i := 0; i < nrecords && r.err == nil; i++ {
+		pathIdx := r.u32()
+		rng := NvtxRange{Ranges: r.u64(), SelfNs: r.u64()}
+		if r.err != nil {
+			break
+		}
+		if int64(pathIdx) >= int64(len(paths)) {
+			return nil, fmt.Errorf("wire: path index %d out of range (%d paths)", pathIdx, len(paths))
+		}
+		rng.Labels, rng.LabelKey = paths[pathIdx], pathKeys[pathIdx]
+		t.Ranges = append(t.Ranges, rng)
+	}
+	return t, r.err
+}
+
+// decodeTables reads the string and NVTX path tables of a Kernels or
+// NvtxTimes payload.
+func decodeTables(r *reader, nstrings, npaths int) (strs []string, paths [][]string, pathKeys []string, err error) {
+	strs = make([]string, 0, nstrings)
+	for i := 0; i < nstrings && r.err == nil; i++ {
+		s := r.str16()
+		if len(s) > MaxNameLen {
+			return nil, nil, nil, fmt.Errorf("wire: string of %d bytes exceeds %d", len(s), MaxNameLen)
+		}
+		strs = append(strs, s)
+	}
+	paths = make([][]string, 0, npaths)
+	pathKeys = make([]string, 0, npaths)
+	for i := 0; i < npaths && r.err == nil; i++ {
+		depth := int(r.u16())
+		if depth == 0 || depth > MaxNvtxDepth {
+			return nil, nil, nil, fmt.Errorf("wire: NVTX path depth %d out of range", depth)
+		}
+		p := make([]string, 0, depth)
+		for j := 0; j < depth && r.err == nil; j++ {
+			idx := int(r.u32())
+			if r.err == nil && idx >= len(strs) {
+				return nil, nil, nil, fmt.Errorf("wire: label index %d out of range (%d strings)", idx, len(strs))
+			}
+			if r.err == nil {
+				if len(strs[idx]) > MaxLabelLen {
+					return nil, nil, nil, fmt.Errorf("wire: NVTX label of %d bytes exceeds %d", len(strs[idx]), MaxLabelLen)
+				}
+				// The library never sends these; they would break LabelKey.
+				if strs[idx] == "" || strings.Contains(strs[idx], LabelSep) {
+					return nil, nil, nil, fmt.Errorf("wire: NVTX label %q is empty or contains NUL", strs[idx])
+				}
+				p = append(p, strs[idx])
+			}
+		}
+		paths = append(paths, p)
+		pathKeys = append(pathKeys, strings.Join(p, LabelSep))
+	}
+	return strs, paths, pathKeys, r.err
 }
 
 type reader struct {

@@ -81,6 +81,13 @@ int warpspan_python_watch(const warpspan_python_api *api);
  */
 int warpspan_nvtx_labels(char *buf, size_t size);
 
+/*
+ * NVTX range times not yet sent to the agent, one line per label path:
+ * "outer > inner<TAB>ranges<TAB>self_ns". Returns the number of paths, or -1
+ * when NVTX isn't routed to this library. For tests and debugging.
+ */
+int warpspan_nvtx_times(char *buf, size_t size);
+
 #ifdef __cplusplus
 }
 #endif
