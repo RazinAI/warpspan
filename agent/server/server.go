@@ -146,6 +146,18 @@ func (s *Server) handle(ctx context.Context, id uint64, conn *net.UnixConn) {
 				return
 			}
 			s.Collector.AddNvtx(id, m)
+		case *wire.SpanParents:
+			if proc == nil {
+				log.Warn("span parents before hello; closing connection")
+				return
+			}
+			s.Collector.AddSpanParents(id, m)
+		case *wire.SpanNvtxTimes:
+			if proc == nil {
+				log.Warn("span NVTX times before hello; closing connection")
+				return
+			}
+			s.Collector.AddSpanNvtx(id, m)
 		}
 	}
 }

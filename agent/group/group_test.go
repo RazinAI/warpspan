@@ -251,3 +251,126 @@ func TestParseMode(t *testing.T) {
 		t.Fatal("want error")
 	}
 }
+
+// A parent span that launched nothing shows everything its children ran; the
+// service view still counts each kernel once.
+func TestParentSpansRollUp(t *testing.T) {
+	child, parent, root := [8]byte{1, 1}, [8]byte{9, 9}, [8]byte{8, 8}
+	for _, mode := range []Mode{Full, Grouped} {
+		g := New(opts(mode))
+		in := snapshot(batch(1, 100, 1))
+		in.Processes[0].SpanParents = map[[8]byte][8]byte{child: parent, parent: root}
+		out, st := g.Apply(in, false)
+		p := out.Processes[0]
+		if sum(p.Samples) != 300 {
+			t.Fatalf("%s: service view %d ns, want 300 (no double counting)", mode, sum(p.Samples))
+		}
+		per := map[[8]byte]int64{}
+		for k, s := range p.SpanSamples {
+			per[k.SpanID] += s.TotalNs
+		}
+		if per[child] != 300 || per[parent] != 300 || per[root] != 300 || st.ParentRows == 0 {
+			t.Fatalf("%s: per-span totals %v, parent rows %d", mode, per, st.ParentRows)
+		}
+	}
+}
+
+// Links are kept for ParentTTL intervals: kernels can come later than the
+// link, which is sent when the span starts.
+func TestParentLinksExpire(t *testing.T) {
+	child, parent := [8]byte{1, 1}, [8]byte{9, 9}
+	o := opts(Full)
+	o.ParentTTL = 2
+	g := New(o)
+	in := &collect.Snapshot{Processes: []collect.ProcessSnapshot{{Process: proc,
+		SpanParents: map[[8]byte][8]byte{child: parent}}}}
+	g.Apply(in, false)
+	hasParent := func() bool {
+		out, _ := g.Apply(snapshot(batch(1, 100, 1)), false)
+		for k := range out.Processes[0].SpanSamples {
+			if k.SpanID == parent {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasParent() { // one interval later
+		t.Fatal("link reported an interval before the kernels must still apply")
+	}
+	if !hasParent() { // using a link keeps it
+		t.Fatal("a link in use must not expire")
+	}
+	g.Apply(&collect.Snapshot{}, false)
+	g.Apply(&collect.Snapshot{}, false)
+	if hasParent() { // 3 intervals after it was last used
+		t.Fatal("link must expire after ParentTTL intervals")
+	}
+}
+
+// A span's NVTX range times go to the span view only; the service view is GPU
+// time, and the nvtx_time profile already has the ranges.
+func TestSpanNvtxOnlyInSpanView(t *testing.T) {
+	for _, mode := range []Mode{Full, Grouped, Off} {
+		rows := batch(1, 100, 1)
+		nk := collect.Key{Device: collect.NvtxDevice, TraceID: [16]byte{1, 1}, SpanID: [8]byte{1, 1}, Labels: "gather batch"}
+		rows[nk] = collect.Stat{Count: 3, TotalNs: 5000}
+		out, _ := New(opts(mode)).Apply(snapshot(rows), false)
+		p := out.Processes[0]
+		for k := range p.Samples {
+			if k.IsNvtx() {
+				t.Fatalf("%s: NVTX row in the service view", mode)
+			}
+		}
+		if sum(p.Samples) != 300 {
+			t.Fatalf("%s: service view %d ns", mode, sum(p.Samples))
+		}
+		var nvtx int64
+		for k, st := range p.SpanSamples {
+			if k.IsNvtx() {
+				nvtx += st.TotalNs
+			}
+		}
+		if want := map[Mode]int64{Full: 5000, Grouped: 5000, Off: 0}[mode]; nvtx != want {
+			t.Fatalf("%s: span view has %d ns of NVTX time, want %d", mode, nvtx, want)
+		}
+	}
+}
+
+// A link that would close a cycle (a parent re-attached under its child) is
+// dropped, and a span keeps its first parent.
+func TestParentCyclesAndReparenting(t *testing.T) {
+	g, c, p, other := [8]byte{1, 1}, [8]byte{2}, [8]byte{3}, [8]byte{4}
+	gr := New(opts(Full))
+	in := snapshot(batch(1, 100, 1))
+	in.Processes[0].SpanParents = map[[8]byte][8]byte{g: c, c: p}
+	gr.Apply(in, false)
+	in = snapshot(batch(1, 100, 1))
+	in.Processes[0].SpanParents = map[[8]byte][8]byte{p: c, c: other}
+	out, _ := gr.Apply(in, false)
+	per := map[[8]byte]int64{}
+	for k, st := range out.Processes[0].SpanSamples {
+		per[k.SpanID] += st.TotalNs
+	}
+	if per[g] != 300 || per[c] != 300 || per[p] != 300 || per[other] != 0 {
+		t.Fatalf("per-span totals %v: want 300 each for the span, its parent and grandparent", per)
+	}
+}
+
+// Spans with only stages (no kernels) don't form groups.
+func TestStageOnlySpansAreNotGroups(t *testing.T) {
+	rows := map[collect.Key]collect.Stat{{Device: collect.NvtxDevice, TraceID: [16]byte{7}, SpanID: [8]byte{7},
+		Labels: "gather batch"}: {Count: 1, TotalNs: 6000}}
+	out, st := New(opts(Grouped)).Apply(snapshot(batch(1, 100, 1), rows), false)
+	if st.Groups != 1 {
+		t.Fatalf("groups %d, want 1 (the kernel span only)", st.Groups)
+	}
+	var stage int64
+	for k, s := range out.Processes[0].SpanSamples {
+		if k.SpanID == [8]byte{7} {
+			stage += s.TotalNs
+		}
+	}
+	if stage != 6000 {
+		t.Fatalf("stage-only span has %d ns in the span view", stage)
+	}
+}

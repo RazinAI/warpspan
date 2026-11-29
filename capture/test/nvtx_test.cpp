@@ -189,6 +189,65 @@ int main(int argc, char **argv) {
                    ooo_wall);
       g_failures++;
     }
+
+    // Per span: ranges that end while a span is current are also kept for
+    // that span, aggregated per path, and moved out when the span changes.
+    auto set_span = reinterpret_cast<void (*)(const uint8_t *, const uint8_t *)>(dlsym(h, "warpspan_set_span"));
+    auto span_pending = reinterpret_cast<int (*)(char *, size_t)>(dlsym(h, "warpspan_span_nvtx_pending"));
+    if (!set_span || !span_pending) {
+      std::fprintf(stderr, "FAIL: warpspan_set_span / warpspan_span_nvtx_pending not found\n");
+      return 1;
+    }
+    const uint8_t tid[16] = {1}, sid[8] = {0, 0, 0, 0, 0, 0, 0, 7};
+    set_span(tid, sid);
+    for (int i = 0; i < 3; i++) {
+      nvtxRangePushA("gather batch");
+      sleep_ms(1);
+      nvtxRangePop();
+    }
+    nvtxRangePushA("no span later");  // ends after the span is cleared: not per span
+    if (span_pending(nullptr, 0) != 0) {
+      std::fprintf(stderr, "FAIL span ranges: moved out before the span changed\n");
+      g_failures++;
+    }
+    set_span(nullptr, nullptr);
+    nvtxRangePop();
+    char sbuf[512];
+    const int sn = span_pending(sbuf, sizeof sbuf);
+    unsigned long long sr = 0, sns = 0;
+    if (sn != 1 || std::sscanf(sbuf, "0000000000000007 outer > gather batch\t%llu\t%llu", &sr, &sns) != 2 || sr != 3 ||
+        sns < 3 * ms) {
+      std::fprintf(stderr, "FAIL span ranges: %d pending: %s\n", sn, sbuf);
+      g_failures++;
+    }
+
+    // A child span's stage inside the parent span's stage: the parent's stage
+    // leaves it out, so adding the child's rows to the parent counts it once.
+    const uint8_t pid_[8] = {0, 0, 0, 0, 0, 0, 0, 8}, cid[8] = {0, 0, 0, 0, 0, 0, 0, 9};
+    set_span(tid, pid_);
+    nvtxRangePushA("P stage");
+    sleep_ms(5);
+    set_span(tid, cid);
+    nvtxRangePushA("C stage");
+    sleep_ms(30);
+    nvtxRangePop();
+    set_span(tid, pid_);
+    sleep_ms(5);
+    nvtxRangePop();
+    set_span(nullptr, nullptr);
+    span_pending(sbuf, sizeof sbuf);
+    unsigned long long p_ns = 0, c_ns = 0;
+    for (char *line = std::strtok(sbuf, "\n"); line; line = std::strtok(nullptr, "\n")) {
+      unsigned long long r, ns;
+      if (std::sscanf(line, "0000000000000008 outer > P stage\t%llu\t%llu", &r, &ns) == 2) p_ns = ns;
+      if (std::sscanf(line, "0000000000000009 outer > P stage > C stage\t%llu\t%llu", &r, &ns) == 2) c_ns = ns;
+    }
+    // Parent: 10 ms of its own; counted with the child's 30 ms it would be 40.
+    if (c_ns < 30 * ms || p_ns < 10 * ms || p_ns >= c_ns) {
+      std::fprintf(stderr, "FAIL nested span stages: parent %llu ns (want ~10 ms, child left out), child %llu ns\n",
+                   p_ns, c_ns);
+      g_failures++;
+    }
     std::printf(g_failures ? "nvtx times test FAILED\n" : "nvtx times test ok\n");
     return g_failures ? 1 : 0;
   }

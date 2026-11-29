@@ -116,6 +116,34 @@ func TestNvtxTimes(t *testing.T) {
 	}
 }
 
+func TestSpanParents(t *testing.T) {
+	in := &SpanParents{PID: 3, Links: []SpanParent{{TraceID: [16]byte{1}, SpanID: [8]byte{2}, ParentID: [8]byte{3}}}}
+	m := EncodeSpanParents(in)
+	if len(m) != HeaderSize+SpanParentsFixedSize+SpanParentSize {
+		t.Fatalf("size %d", len(m))
+	}
+	got, err := Decode(m)
+	if err != nil || !reflect.DeepEqual(got, in) {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	if _, err := Decode(m[:len(m)-1]); err == nil {
+		t.Fatal("truncated: expected error")
+	}
+}
+
+func TestSpanNvtxTimes(t *testing.T) {
+	in := &SpanNvtxTimes{PID: 4, Ranges: []SpanNvtxRange{{TraceID: [16]byte{1}, SpanID: [8]byte{2},
+		NvtxRange: NvtxRange{Labels: []string{"gather batch"}, Ranges: 3, SelfNs: 39000}}}}
+	got, err := Decode(EncodeSpanNvtxTimes(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Ranges[0].LabelKey = "gather batch"
+	if !reflect.DeepEqual(got, in) {
+		t.Fatalf("got %+v want %+v", got, in)
+	}
+}
+
 func TestUnknownType(t *testing.T) {
 	m := EncodeHello(&Hello{})
 	binary.LittleEndian.PutUint16(m[6:], 99)

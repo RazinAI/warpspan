@@ -20,7 +20,7 @@ Source of truth: `capture/protocol.h` (C++) and `agent/wire` (Go). Change both t
 |---|---|---|
 | 0 | u32 | magic `0x4E505357` (`"WSPN"`) |
 | 4 | u16 | version (`2`; the agent also accepts `1`, from older libraries) |
-| 6 | u16 | type: `1` = Hello, `2` = Kernels, `3` = NvtxTimes |
+| 6 | u16 | type: `1` = Hello, `2` = Kernels, `3` = NvtxTimes, `4` = SpanParents, `5` = SpanNvtxTimes |
 | 8 | u32 | payload length (bytes after the header) |
 | 12 | u32 | pid of the sending process (in its own pid namespace) |
 
@@ -94,6 +94,25 @@ and sends them a second later (at exit they are lost).
 Agents before this message type close the connection on it, and the library
 then reconnects every 2 s and loses kernels in between: upgrade the agent
 before the library. Agents since skip message types they don't know.
+
+## SpanParents (type 4)
+
+Span -> parent links from `warpspan_span_parent`, sent about once a second.
+
+```
+u32 count
+count × 32 bytes: u8 trace_id[16] | u8 span_id[8] | u8 parent_span_id[8]
+```
+
+## SpanNvtxTimes (type 5)
+
+The stages of spans: NVTX ranges pushed and popped while a span was current
+on their thread, directly inside it, with their whole duration. Same layout as
+NvtxTimes, but each record is 44 bytes:
+
+```
+u8 trace_id[16] | u8 span_id[8] | u32 path_index | u64 ranges | u64 total_ns
+```
 
 ## Trust model
 

@@ -15,19 +15,22 @@ const (
 	Magic uint32 = 0x4E505357 // "WSPN"
 	// Version is what the capture library sends. Version 1 (no NVTX labels) is
 	// still accepted, from libraries older than the agent.
-	Version            uint16 = 2
-	HeaderSize                = 16
-	KernelsFixedSizeV1        = 16
-	KernelRecordSizeV1        = 48
-	KernelsFixedSize          = 20
-	KernelRecordSize          = 52
-	NvtxTimesFixedSize        = 12
-	NvtxRecordSize            = 20
-	NoPath             uint32 = 0xFFFFFFFF // record launched outside any NVTX range
-	MaxMessage                = 60 * 1024
-	MaxNameLen                = 2048 // the capture library truncates kernel names to this
-	MaxNvtxDepth              = 32   // and records at most this many nested NVTX ranges
-	MaxLabelLen               = 256  // and truncates NVTX messages to this
+	Version              uint16 = 2
+	HeaderSize                  = 16
+	KernelsFixedSizeV1          = 16
+	KernelRecordSizeV1          = 48
+	KernelsFixedSize            = 20
+	KernelRecordSize            = 52
+	NvtxTimesFixedSize          = 12
+	NvtxRecordSize              = 20
+	SpanParentsFixedSize        = 4
+	SpanParentSize              = 32
+	SpanNvtxRecordSize          = 44
+	NoPath               uint32 = 0xFFFFFFFF // record launched outside any NVTX range
+	MaxMessage                  = 60 * 1024
+	MaxNameLen                  = 2048 // the capture library truncates kernel names to this
+	MaxNvtxDepth                = 32   // and records at most this many nested NVTX ranges
+	MaxLabelLen                 = 256  // and truncates NVTX messages to this
 )
 
 // LabelSep joins Kernel.Labels into Kernel.LabelKey. NVTX messages are C
@@ -36,9 +39,11 @@ const LabelSep = "\x00"
 
 // Message types.
 const (
-	TypeHello     uint16 = 1
-	TypeKernels   uint16 = 2
-	TypeNvtxTimes uint16 = 3
+	TypeHello         uint16 = 1
+	TypeKernels       uint16 = 2
+	TypeNvtxTimes     uint16 = 3
+	TypeSpanParents   uint16 = 4
+	TypeSpanNvtxTimes uint16 = 5
 )
 
 // ErrUnknownType is returned for a message type this agent doesn't know, from
@@ -98,12 +103,40 @@ type NvtxTimes struct {
 	Ranges []NvtxRange
 }
 
+// SpanNvtxRange is the time a span's thread spent inside one NVTX path
+// while the span was current.
+type SpanNvtxRange struct {
+	TraceID [16]byte
+	SpanID  [8]byte
+	NvtxRange
+}
+
+// SpanNvtxTimes is a batch of per-span NVTX range times.
+type SpanNvtxTimes struct {
+	PID    uint32
+	Ranges []SpanNvtxRange
+}
+
+// SpanParent says span SpanID of trace TraceID is a child of ParentID.
+type SpanParent struct {
+	TraceID  [16]byte
+	SpanID   [8]byte
+	ParentID [8]byte
+}
+
+// SpanParents is a batch of span -> parent links reported by the bridges.
+type SpanParents struct {
+	PID   uint32
+	Links []SpanParent
+}
+
 var le = binary.LittleEndian
 
 // ErrShort is returned when a message ends before its declared contents.
 var ErrShort = errors.New("wire: message too short")
 
-// Decode parses one message. It returns *Hello, *Kernels or *NvtxTimes.
+// Decode parses one message. It returns *Hello, *Kernels, *NvtxTimes,
+// *SpanParents or *SpanNvtxTimes.
 func Decode(msg []byte) (any, error) {
 	if len(msg) > MaxMessage {
 		return nil, fmt.Errorf("wire: message of %d bytes exceeds %d", len(msg), MaxMessage)
@@ -135,6 +168,10 @@ func Decode(msg []byte) (any, error) {
 		m, err = decodeKernels(&r, pid, version)
 	case TypeNvtxTimes:
 		m, err = decodeNvtxTimes(&r, pid)
+	case TypeSpanParents:
+		m, err = decodeSpanParents(&r, pid)
+	case TypeSpanNvtxTimes:
+		m, err = decodeSpanNvtxTimes(&r, pid)
 	default:
 		return nil, fmt.Errorf("%w %d", ErrUnknownType, typ)
 	}
@@ -239,6 +276,54 @@ func decodeNvtxTimes(r *reader, pid uint32) (*NvtxTimes, error) {
 		t.Ranges = append(t.Ranges, rng)
 	}
 	return t, r.err
+}
+
+func decodeSpanNvtxTimes(r *reader, pid uint32) (*SpanNvtxTimes, error) {
+	nstrings, npaths, nrecords := int(r.u32()), int(r.u32()), int(r.u32())
+	if r.err != nil {
+		return nil, r.err
+	}
+	if nstrings*2+npaths*2+nrecords*SpanNvtxRecordSize > len(r.b) {
+		return nil, ErrShort
+	}
+	_, paths, pathKeys, err := decodeTables(r, nstrings, npaths)
+	if err != nil {
+		return nil, err
+	}
+	t := &SpanNvtxTimes{PID: pid, Ranges: make([]SpanNvtxRange, 0, nrecords)}
+	for i := 0; i < nrecords && r.err == nil; i++ {
+		var rng SpanNvtxRange
+		r.bytes(rng.TraceID[:])
+		r.bytes(rng.SpanID[:])
+		pathIdx := r.u32()
+		rng.Ranges, rng.SelfNs = r.u64(), r.u64()
+		if r.err != nil {
+			break
+		}
+		if int64(pathIdx) >= int64(len(paths)) {
+			return nil, fmt.Errorf("wire: path index %d out of range (%d paths)", pathIdx, len(paths))
+		}
+		rng.Labels, rng.LabelKey = paths[pathIdx], pathKeys[pathIdx]
+		t.Ranges = append(t.Ranges, rng)
+	}
+	return t, r.err
+}
+
+func decodeSpanParents(r *reader, pid uint32) (*SpanParents, error) {
+	n := int(r.u32())
+	if r.err != nil {
+		return nil, r.err
+	}
+	if n*SpanParentSize > len(r.b) {
+		return nil, ErrShort
+	}
+	p := &SpanParents{PID: pid, Links: make([]SpanParent, n)}
+	for i := range p.Links {
+		r.bytes(p.Links[i].TraceID[:])
+		r.bytes(p.Links[i].SpanID[:])
+		r.bytes(p.Links[i].ParentID[:])
+	}
+	return p, r.err
 }
 
 // decodeTables reads the string and NVTX path tables of a Kernels or

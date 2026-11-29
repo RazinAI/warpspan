@@ -54,7 +54,7 @@ total (all threads)
 
 That is Argus running 8 streams for 35 s. Each frame's width is the range's **self time**: its duration minus the ranges nested inside it, so a parent and its children add up and nothing is counted twice. It is wall time on the thread, whatever the thread did inside the range: computing, waiting on a lock or a queue, or waiting for the GPU (TensorRT's `enqueue` blocks while it runs the model). Several threads in the same stage add up, so the total can be longer than the run.
 
-Unlike `gpu_time`, a stage doesn't need CUDA kernels to show up: one that runs only on the CPU, or on the hardware video decoder (NVDEC) and encoder (NVENC), still shows up with its duration. The process itself must use CUDA, though: the times are sent by the library's background thread, which starts when CUDA initialises with `CUDA_INJECTION64_PATH` set. Ranges in a process that never initialises CUDA are counted but not sent. It isn't linked to spans.
+Unlike `gpu_time`, a stage doesn't need CUDA kernels to show up: one that runs only on the CPU, or on the hardware video decoder (NVDEC) and encoder (NVENC), still shows up with its duration. The process itself must use CUDA, though: the times are sent by the library's background thread, which starts when CUDA initialises with `CUDA_INJECTION64_PATH` set. Ranges in a process that never initialises CUDA are counted but not sent. The per-span view has each span's own stages: see [Parent spans and CPU stages](/docs/span-profiles#parent-spans-and-cpu-stages).
 
 A range is counted when it ends, with its whole duration, in the second it ends. A range that stays open for minutes (a training epoch, a thread's whole lifetime) shows up as one spike when it is popped, or not at all if the process exits first.
 

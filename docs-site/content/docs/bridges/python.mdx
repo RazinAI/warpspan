@@ -40,6 +40,10 @@ asyncio runs each task step in the task's own context, and thread pools (FastAPI
 
 The watcher works in the main interpreter only. Sub-interpreters, and gevent or greenlet, behave like older Pythons.
 
+## Parent spans
+
+The bridge reports each span's parent (from the SDK span) to the library, so a parent span's profile also has everything its child spans ran. Remote parents (another service's spans) aren't reported.
+
 ## Checking it
 
 At exit the library prints `warpspan: exiting: N kernels, M linked to spans`. With spans in the app and M at 0, the bridge didn't load: check `PYTHONPATH` or, under `opentelemetry-instrument`, that the package is installed.

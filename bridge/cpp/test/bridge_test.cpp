@@ -133,6 +133,58 @@ void test_threads_are_independent() {
   CHECK(current() == 5);
 }
 
+// A span in trace trace_seed (make_span puts every span in its own trace).
+nostd::shared_ptr<trace::Span> span_in(uint8_t trace_seed, uint8_t span_seed) {
+  uint8_t tid[16] = {}, sid[8] = {};
+  tid[15] = trace_seed;
+  sid[7] = span_seed;
+  return nostd::shared_ptr<trace::Span>(new TestSpan(
+      trace::SpanContext(trace::TraceId(tid), trace::SpanId(sid), trace::TraceFlags(trace::TraceFlags::kIsSampled), false),
+      true));
+}
+
+int (*pending_parents)(uint8_t *, size_t);
+
+// Spans attached under a span of the same trace are reported as its children.
+void test_parents() {
+  if (!pending_parents) {
+    std::fprintf(stderr, "warpspan_span_parents_pending missing\n");
+    failures++;
+    return;
+  }
+  const int before = pending_parents(nullptr, 0);
+  auto root_span = span_in(40, 20);
+  {
+    trace::Scope root(root_span);
+    {
+      trace::Scope child(span_in(40, 21));
+      trace::Scope grandchild(span_in(40, 22));
+    }
+    trace::Scope sibling(span_in(40, 23));
+    {
+      // The root attached again inside a child's scope: not a child of it.
+      trace::Scope child2(span_in(40, 25));
+      auto root_again = root_span;
+      trace::Scope again(root_again);
+    }
+    trace::Scope other_trace(span_in(41, 24));  // not a child: another trace
+  }
+  uint8_t buf[32 * 64];
+  const int n = pending_parents(buf, 64);
+  std::map<int, int> parent;  // span seed -> parent seed
+  for (int i = before; i < n && i < 64; i++) {
+    CHECK(buf[32 * i + 15] == 40);  // trace
+    parent[buf[32 * i + 23]] = buf[32 * i + 31];
+  }
+  CHECK(n - before == 4);
+  CHECK(parent[21] == 20);
+  CHECK(parent[25] == 23);
+  CHECK(parent[22] == 21);
+  CHECK(parent[23] == 20);
+  CHECK(parent.count(24) == 0);
+  CHECK(parent.count(20) == 0);  // the root has no parent
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -165,6 +217,8 @@ int main(int argc, char **argv) {
   test_unsampled_remote_and_null_spans_clear();
   test_tagging();
   test_threads_are_independent();
+  pending_parents = reinterpret_cast<int (*)(uint8_t *, size_t)>(dlsym(lib, "warpspan_span_parents_pending"));
+  test_parents();
 
   if (failures) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);

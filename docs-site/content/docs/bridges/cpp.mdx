@@ -21,3 +21,5 @@ Add `bridge/cpp/include` to your include path. The header needs the opentelemetr
 - Calling it again does nothing.
 
 Spans are tracked per thread. Coroutines or fibers that switch spans without `Attach` and `Detach` get kernels attributed to the last attached span.
+
+Parent spans: the C++ API doesn't expose a span's parent, so the bridge takes the span that was current when a span is attached, if it's in the same trace. That is the parent with the usual `StartSpan` and `WithActiveSpan` on one thread. A span started with an explicit parent and attached under a different span is counted under the span it was attached under.

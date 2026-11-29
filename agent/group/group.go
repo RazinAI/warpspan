@@ -2,7 +2,9 @@
 //
 // The collector keeps one sample per (span, NVTX path, kernel). With spans
 // that is about one sample per kernel launch, growing with traffic. Grouper
-// turns a snapshot into two views that never count a kernel twice:
+// turns a snapshot into two views. Within one span's profile no kernel counts
+// twice; summed over all spans, span_gpu_time counts a kernel once per level
+// of span nesting (see parent spans below), the service view exactly once:
 //
 //   - Samples (exported as gpu_time): the service view. Span links removed.
 //     In grouped mode, kernels launched under a span sit under a group frame
@@ -13,6 +15,11 @@
 //     common NVTX prefix, in one row per device; the slowest spans of the
 //     interval (exemplars) keep all their rows. In full mode every span keeps
 //     all rows.
+//
+// Parent spans: the bridges report span -> parent links. In the span view, a
+// span's rows are also added to each of its ancestors (up to 32 levels), so
+// a parent span that launched nothing itself shows everything below it. The
+// service view isn't affected: there every kernel still counts once.
 //
 // Kernels finish after the span that launched them, so a span seen near the
 // end of an interval may still get kernels: spans whose last kernel ended
@@ -71,17 +78,24 @@ type Options struct {
 	MaxGroups int
 	// MaxHeldRows bounds the held rows per process; past it spans aren't held.
 	MaxHeldRows int
+	// ParentTTL: a span -> parent link is kept this many intervals after it
+	// was last reported (kernels can arrive intervals after the span started).
+	ParentTTL uint64
+	// MaxParents bounds the links kept per process.
+	MaxParents int
 }
 
 // DefaultOptions are the agent's defaults.
 func DefaultOptions() Options {
 	return Options{Mode: Grouped, Exemplars: 1, SlowQuantile: 0.9, MinSpansForSlow: 10, HoldBackNs: 2e9,
-		MinSlowRatio: 1.2, MaxGroups: 64, MaxHeldRows: 50_000}
+		MinSlowRatio: 1.2, MaxGroups: 64, MaxHeldRows: 50_000, ParentTTL: 6, MaxParents: 500_000}
 }
 
 // Stats describe one Apply, for the agent's log.
 type Stats struct {
 	Spans, Groups, Exemplars, HeldBack int
+	// ParentRows are span-view rows added to parent spans.
+	ParentRows int
 }
 
 type spanID struct {
@@ -98,12 +112,19 @@ type Grouper struct {
 	// is held at most once, so one that keeps launching kernels (a training
 	// loop, a long stream) is exported as it goes, in parts.
 	heldOnce map[*collect.Process]map[spanID]bool
+	parents  map[*collect.Process]map[[8]byte]parentLink
+	gen      uint64 // Apply calls so far
+}
+
+type parentLink struct {
+	parent [8]byte
+	gen    uint64 // last interval it was reported in
 }
 
 // New returns a Grouper.
 func New(opts Options) *Grouper {
 	return &Grouper{opts: opts, pending: map[*collect.Process]map[collect.Key]collect.Stat{},
-		heldOnce: map[*collect.Process]map[spanID]bool{}}
+		heldOnce: map[*collect.Process]map[spanID]bool{}, parents: map[*collect.Process]map[[8]byte]parentLink{}}
 }
 
 // Apply turns a collector snapshot into the service and span views. final
@@ -114,6 +135,11 @@ func (g *Grouper) Apply(s *collect.Snapshot, final bool) (*collect.Snapshot, Sta
 	prev, prevHeld := g.pending, g.heldOnce
 	g.pending = map[*collect.Process]map[collect.Key]collect.Stat{}
 	g.heldOnce = map[*collect.Process]map[spanID]bool{}
+	g.gen++
+	for _, ps := range s.Processes {
+		g.addParents(ps.Process, ps.SpanParents)
+	}
+	g.pruneParents()
 	seen := map[*collect.Process]bool{}
 	for _, ps := range s.Processes {
 		seen[ps.Process] = true
@@ -134,7 +160,112 @@ func (g *Grouper) Apply(s *collect.Snapshot, final bool) (*collect.Snapshot, Sta
 	for _, p := range idle {
 		out.Processes = append(out.Processes, g.process(collect.ProcessSnapshot{Process: p}, prev[p], nil, true, &stats))
 	}
+	for _, ps := range s.Processes {
+		if ps.Closed {
+			delete(g.parents, ps.Process)
+		}
+	}
 	return out, stats
+}
+
+func (g *Grouper) addParents(p *collect.Process, links map[[8]byte][8]byte) {
+	if len(links) == 0 {
+		return
+	}
+	m := g.parents[p]
+	if m == nil {
+		m = map[[8]byte]parentLink{}
+		g.parents[p] = m
+	}
+	for span, parent := range links {
+		old, ok := m[span]
+		switch {
+		case ok && old.parent == parent:
+			m[span] = parentLink{parent: parent, gen: g.gen} // refreshed
+		case ok:
+			// A span has one parent: keep the first one reported.
+		case len(m) >= g.opts.MaxParents:
+		case reaches(m, parent, span):
+			// The parent's chain leads back to the span: drop, no cycles.
+		default:
+			m[span] = parentLink{parent: parent, gen: g.gen}
+		}
+	}
+}
+
+// reaches reports whether span's ancestors (up to 32 levels) include target.
+func reaches(m map[[8]byte]parentLink, span, target [8]byte) bool {
+	cur := span
+	for depth := 0; depth < 32; depth++ {
+		if cur == target {
+			return true
+		}
+		l, ok := m[cur]
+		if !ok {
+			return false
+		}
+		cur = l.parent
+	}
+	return true // too deep: treat as a cycle
+}
+
+// pruneParents drops links not reported for ParentTTL intervals, and the
+// maps of processes that sent nothing for that long.
+func (g *Grouper) pruneParents() {
+	for p, m := range g.parents {
+		for span, l := range m {
+			if g.gen-l.gen > g.opts.ParentTTL {
+				delete(m, span)
+			}
+		}
+		if len(m) == 0 {
+			delete(g.parents, p)
+		}
+	}
+}
+
+// rollUp adds every span-view row to the span's ancestors as well.
+func (g *Grouper) rollUp(p *collect.Process, perSpan map[collect.Key]collect.Stat, stats *Stats) map[collect.Key]collect.Stat {
+	links := g.parents[p]
+	if len(links) == 0 || len(perSpan) == 0 {
+		return perSpan
+	}
+	out := make(map[collect.Key]collect.Stat, len(perSpan))
+	for k, st := range perSpan {
+		add(out, k, st)
+	}
+	for k, st := range perSpan {
+		cur := k.SpanID
+		var seen [32][8]byte // ancestors already added for this row
+		n := 0
+	walk:
+		for n < len(seen) {
+			l, ok := links[cur]
+			if !ok {
+				break
+			}
+			if l.parent == k.SpanID {
+				break // links are cycle-free when added; this is only a guard
+			}
+			for _, s := range seen[:n] {
+				if s == l.parent {
+					break walk
+				}
+			}
+			seen[n] = l.parent
+			n++
+			// In use: a span that stays current for long keeps its link.
+			links[cur] = parentLink{parent: l.parent, gen: g.gen}
+			ak := k
+			ak.SpanID = l.parent
+			if _, exists := out[ak]; !exists {
+				stats.ParentRows++
+			}
+			add(out, ak, st)
+			cur = l.parent
+		}
+	}
+	return out
 }
 
 func merged(a, b map[collect.Key]collect.Stat) map[collect.Key]collect.Stat {
@@ -217,14 +348,18 @@ func (g *Grouper) process(ps collect.ProcessSnapshot, samples map[collect.Key]co
 	case Off:
 		for _, rows := range spans {
 			for k, st := range rows {
-				add(out.Samples, unlinked(k), st)
+				if !k.IsNvtx() { // NVTX times are in nvtx_time already
+					add(out.Samples, unlinked(k), st)
+				}
 			}
 		}
 	case Full:
 		out.SpanSamples = map[collect.Key]collect.Stat{}
 		for _, rows := range spans {
 			for k, st := range rows {
-				add(out.Samples, unlinked(k), st)
+				if !k.IsNvtx() {
+					add(out.Samples, unlinked(k), st)
+				}
 				out.SpanSamples[k] = st
 			}
 		}
@@ -232,6 +367,7 @@ func (g *Grouper) process(ps collect.ProcessSnapshot, samples map[collect.Key]co
 		out.SpanSamples = map[collect.Key]collect.Stat{}
 		g.grouped(spans, out.Samples, out.SpanSamples, stats)
 	}
+	out.SpanSamples = g.rollUp(ps.Process, out.SpanSamples, stats)
 	return out
 }
 
@@ -248,10 +384,18 @@ func (g *Grouper) grouped(spans map[spanID]map[collect.Key]collect.Stat, service
 	groups := map[uint64][]*spanInfo{}
 	for id, rows := range spans {
 		si := &spanInfo{id: id, rows: rows, shape: shapeOf(rows)}
-		for _, st := range rows {
-			si.total += st.TotalNs
+		kernels := 0
+		for k, st := range rows {
+			if !k.IsNvtx() { // typical/slow and exemplars go by GPU time
+				si.total += st.TotalNs
+				kernels++
+			}
 		}
 		infos = append(infos, si)
+		if kernels == 0 {
+			si.frame = "[spans · no GPU work]" // only stages: not a group
+			continue
+		}
 		groups[si.shape] = append(groups[si.shape], si)
 	}
 	stats.Groups += len(groups)
@@ -307,6 +451,9 @@ func (g *Grouper) grouped(spans map[spanID]map[collect.Key]collect.Stat, service
 	})
 	for i, si := range infos {
 		for k, st := range si.rows {
+			if k.IsNvtx() {
+				continue
+			}
 			sk := unlinked(k)
 			sk.Labels = withFrame(si.frame, k.Labels)
 			add(service, sk, st)
@@ -344,8 +491,12 @@ func (g *Grouper) grouped(spans map[spanID]map[collect.Key]collect.Stat, service
 			d.st = d.st.Merge(st)
 		}
 		for dev, d := range byDev {
+			name := fmt.Sprintf("(%d kernel rows; per-kernel detail in gpu_time)", d.rows)
+			if dev == collect.NvtxDevice {
+				name = fmt.Sprintf("(%d NVTX ranges; per-range detail in nvtx_time)", d.rows)
+			}
 			k := collect.Key{
-				Name:    fmt.Sprintf("(%d kernel rows; per-kernel detail in gpu_time)", d.rows),
+				Name:    name,
 				Device:  dev,
 				TraceID: si.id.trace,
 				SpanID:  si.id.span,
@@ -362,6 +513,9 @@ func (g *Grouper) grouped(spans map[spanID]map[collect.Key]collect.Stat, service
 func shapeOf(rows map[collect.Key]collect.Stat) uint64 {
 	keys := make([]string, 0, len(rows))
 	for k := range rows {
+		if k.IsNvtx() { // stages arrive on their own schedule: shape is kernels only
+			continue
+		}
 		keys = append(keys, fmt.Sprintf("%s\x01%s\x01%d", k.Labels, k.Name, k.Device))
 	}
 	sort.Strings(keys)

@@ -38,6 +38,10 @@ type Process struct {
 	Resource []Attr // OTel resource attributes, service.name first
 }
 
+// NvtxDevice in Key.Device marks a span's NVTX range time (CPU thread time,
+// Name empty) rather than a kernel. Such samples only go to the per-span view.
+const NvtxDevice = ^uint32(0)
+
 // Key groups kernel executions into one profile sample. TraceID/SpanID are
 // zero for kernels not launched inside a span.
 type Key struct {
@@ -61,6 +65,9 @@ func (k Key) LabelList() []string {
 	}
 	return strings.Split(k.Labels, LabelSep)
 }
+
+// IsNvtx reports whether the sample is NVTX range time of a span.
+func (k Key) IsNvtx() bool { return k.Device == NvtxDevice }
 
 // Linked reports whether the sample belongs to a span.
 func (k Key) Linked() bool { return k.SpanID != [8]byte{} }
@@ -93,10 +100,15 @@ type ProcessSnapshot struct {
 	// whatever they did): Key.Labels is the path, the other fields are zero;
 	// Stat.Count is ranges ended, Stat.TotalNs their self time.
 	NvtxSamples map[Key]Stat
+	// SpanParents maps span -> parent span for the links the bridges
+	// reported during the interval (agent/group keeps them longer).
+	SpanParents map[[8]byte][8]byte
 	// Closed is set on the last snapshot of a process that disconnected.
 	Closed   bool
 	Dropped  uint64 // records the capture library lost during the interval
 	Unlinked int64  // kernels whose span was discarded because of the sample cap
+	// StagesDropped: per-span NVTX stage rows dropped at their own cap.
+	StagesDropped int64
 }
 
 // Snapshot is everything collected during one interval.
@@ -107,6 +119,7 @@ type Snapshot struct {
 
 type procState struct {
 	snap         ProcessSnapshot
+	stageKeys    int    // NvtxDevice keys in snap.Samples: not counted against the kernel cap
 	droppedTotal uint64 // last DroppedTotal reported
 	droppedBase  uint64 // DroppedTotal at the start of the interval
 	seenDropped  bool
@@ -158,19 +171,24 @@ func (c *Collector) Add(id uint64, k *wire.Kernels) {
 	}
 	for i := range k.Records {
 		r := &k.Records[i]
-		key := Key{Name: r.Name, Device: r.Device, TraceID: r.TraceID, SpanID: r.SpanID, Labels: r.LabelKey}
+		dev := r.Device
+		if dev == NvtxDevice { // reserved for NVTX stages
+			dev--
+		}
+		key := Key{Name: r.Name, Device: dev, TraceID: r.TraceID, SpanID: r.SpanID, Labels: r.LabelKey}
+		kernelKeys := len(ps.snap.Samples) - ps.stageKeys
 		st, ok := ps.snap.Samples[key]
-		if !ok && len(ps.snap.Samples) >= c.maxKeys && (key.Linked() || key.Labels != "") {
+		if !ok && kernelKeys >= c.maxKeys && (key.Linked() || key.Labels != "") {
 			// Past the soft cap, new samples lose their span and NVTX labels;
 			// the reserve up to maxKeysHard keeps bare kernel names.
 			if key.Linked() {
 				ps.snap.Unlinked++
 			}
-			key = Key{Name: r.Name, Device: r.Device}
+			key = Key{Name: r.Name, Device: dev}
 			st, ok = ps.snap.Samples[key]
 		}
-		if !ok && len(ps.snap.Samples) >= c.maxKeysHard {
-			key = Key{Name: OtherKernels, Device: r.Device}
+		if !ok && kernelKeys >= c.maxKeysHard {
+			key = Key{Name: OtherKernels, Device: dev}
 			st = ps.snap.Samples[key]
 		}
 		st.Count++
@@ -215,6 +233,60 @@ func (c *Collector) AddNvtx(id uint64, t *wire.NvtxTimes) {
 	}
 }
 
+// AddSpanNvtx records per-span NVTX stage times as span-linked samples with
+// Device NvtxDevice. They have their own budget (a quarter of the sample
+// cap), so they don't push kernels past theirs; past it new ones are dropped
+// and counted in StagesDropped.
+func (c *Collector) AddSpanNvtx(id uint64, t *wire.SpanNvtxTimes) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ps := c.procs[id]
+	if ps == nil {
+		return
+	}
+	for _, r := range t.Ranges {
+		if r.SpanID == [8]byte{} {
+			continue
+		}
+		key := Key{Device: NvtxDevice, TraceID: r.TraceID, SpanID: r.SpanID, Labels: r.LabelKey}
+		st, ok := ps.snap.Samples[key]
+		if !ok {
+			if ps.stageKeys >= max(c.maxKeys/4, 1) {
+				ps.snap.StagesDropped++
+				continue
+			}
+			ps.stageKeys++
+		}
+		st.Count = addSat(st.Count, r.Ranges)
+		st.TotalNs = addSat(st.TotalNs, r.SelfNs)
+		ps.snap.Samples[key] = st
+	}
+}
+
+// MaxSpanParentsPerInterval bounds the links kept per process per interval.
+const MaxSpanParentsPerInterval = 200_000
+
+// AddSpanParents records span -> parent links for a connection.
+func (c *Collector) AddSpanParents(id uint64, p *wire.SpanParents) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ps := c.procs[id]
+	if ps == nil {
+		return
+	}
+	if ps.snap.SpanParents == nil {
+		ps.snap.SpanParents = map[[8]byte][8]byte{}
+	}
+	for _, l := range p.Links {
+		if _, ok := ps.snap.SpanParents[l.SpanID]; !ok && len(ps.snap.SpanParents) >= MaxSpanParentsPerInterval {
+			continue
+		}
+		if l.SpanID != l.ParentID && l.SpanID != [8]byte{} && l.ParentID != [8]byte{} {
+			ps.snap.SpanParents[l.SpanID] = l.ParentID
+		}
+	}
+}
+
 // addSat adds a peer-supplied counter without wrapping past math.MaxInt64.
 func addSat(a int64, b uint64) int64 {
 	if b > uint64(math.MaxInt64-a) {
@@ -248,10 +320,12 @@ func (c *Collector) Snapshot(now time.Time) *Snapshot {
 			ps.snap.Dropped = ps.droppedTotal - ps.droppedBase
 		}
 		ps.snap.Closed = ps.closed
-		if len(ps.snap.Samples) > 0 || len(ps.snap.NvtxSamples) > 0 || ps.snap.Dropped > 0 || ps.closed {
+		if len(ps.snap.Samples) > 0 || len(ps.snap.NvtxSamples) > 0 || len(ps.snap.SpanParents) > 0 ||
+			ps.snap.Dropped > 0 || ps.closed {
 			s.Processes = append(s.Processes, ps.snap)
 		}
 		ps.snap = ProcessSnapshot{Process: ps.snap.Process, Samples: map[Key]Stat{}}
+		ps.stageKeys = 0
 		ps.droppedBase = max(ps.droppedBase, ps.droppedTotal)
 		if ps.closed {
 			delete(c.procs, id)

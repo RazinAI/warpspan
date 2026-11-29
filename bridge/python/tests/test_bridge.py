@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import ctypes
 import os
 import shutil
 import subprocess
@@ -266,3 +267,35 @@ print("ok")
         [sys.executable, str(script)], env=env, check=False, capture_output=True, text=True, timeout=60
     )
     assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr
+
+
+def _pending_parents() -> dict[int, int]:
+    """span_id -> parent span_id the library holds, for this test's spans."""
+    lib = ctypes.CDLL(str(LIB))
+    fn = lib.warpspan_span_parents_pending
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    fn.restype = ctypes.c_int
+    n = fn(None, 0)
+    buf = ctypes.create_string_buffer(32 * max(n, 1))
+    fn(buf, n)
+    raw = buf.raw
+    return {
+        int.from_bytes(raw[32 * i + 16 : 32 * i + 24], "big"): int.from_bytes(
+            raw[32 * i + 24 : 32 * i + 32], "big"
+        )
+        for i in range(n)
+    }
+
+
+def test_parent_spans_are_reported():
+    with (
+        tracer.start_as_current_span("root") as root,
+        tracer.start_as_current_span("child") as child,
+        tracer.start_as_current_span("grandchild") as grandchild,
+    ):
+        pass
+    parents = _pending_parents()
+    rid, cid, gid = (s.get_span_context().span_id for s in (root, child, grandchild))
+    assert parents.get(cid) == rid
+    assert parents.get(gid) == cid
+    assert rid not in parents

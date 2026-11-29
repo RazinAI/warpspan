@@ -7,7 +7,7 @@ A GPU service launches thousands of kernels a second. Keeping every kernel of ev
 
 ## Two views
 
-The agent exports two kinds of profile, and no kernel is counted twice in either:
+The agent exports two kinds of profile. In the service view every kernel counts once. In one span's profile no kernel counts twice either; summed over all spans, though, `span_gpu_time` counts a kernel once for its span and once more for each ancestor (see below), so don't use it for totals:
 
 | Profile type | What it is | Use it for |
 | --- | --- | --- |
@@ -15,6 +15,30 @@ The agent exports two kinds of profile, and no kernel is counted twice in either
 | `span_gpu_time` | The per-span view, linked to each span | Grafana's **Profiles for this span** |
 
 Point Tempo's **Trace to profiles** at `span_gpu_time` (the compose stack does).
+
+## Parent spans and CPU stages
+
+A span's profile has everything below it in the trace. The bridges report each span's parent, and the agent adds every span's rows to all its ancestors in the per-span view: in a trace like
+
+```
+infer batch       ← the request
+├─ gather batch   ← CPU only
+└─ tensorrt infer ← launches the kernels
+```
+
+`infer batch` shows the kernels of `tensorrt infer` too, although it launched none itself. The service view (`gpu_time`) is not affected: there every kernel counts once. A span has one parent, the first reported; a link that would make a cycle is ignored. The Python and C++ bridges report parents; with the Go, Java and Rust bridges a span only has the kernels launched while it was itself current.
+
+With NVTX routed to Warpspan, a span's profile also has its **stages**: the NVTX ranges pushed and popped while it was current, directly inside it, with their whole duration. They sit under their own root, `cpu (NVTX ranges)`, next to `cuda:0`:
+
+```
+infer batch
+├─ cuda:0             11.1 ms   GPU time of its kernels (the tree of layers and kernels)
+└─ cpu (NVTX ranges)  20.7 ms   thread time in its stages
+   ├─ infer batch n=8 20.7 ms
+   └─ gather batch     0.006 ms
+```
+
+So `gather batch`, which runs no kernels, has a profile with its range. A stage of a child span inside a stage of its parent is left out of the parent's stage, so the parent shows it once, under the child's path. A range that is open around the span (pushed before the span starts) isn't a stage of it. Stages are sent within about a second, and those of a thread that exits while a span is still current are lost. The two roots are different clocks: GPU time of the kernels, and wall time of the thread inside the ranges (which includes waiting for the GPU). Their sum is not the span's duration. Ranges nested inside a stage (TensorRT's per-layer ranges) aren't kept per span; their times are in the `nvtx_time` profile.
 
 ## Grouping (the default, `--span-profiles=grouped`)
 
@@ -41,7 +65,7 @@ Kernels finish after the span that launched them. Spans whose last kernel ended 
 | `--span-profiles` | Per-span view | Cost |
 | --- | --- | --- |
 | `grouped` (default) | Each span's own total and group; every kernel for the slowest spans | About one row per span instead of one per kernel, plus one profile per group |
-| `full` | Every span keeps every kernel | About one row per kernel launch; fine for a short local run |
+| `full` | Every span keeps every kernel | About one row per kernel launch per level of span nesting (a span's rows are repeated in each ancestor); fine for a short local run |
 | `off` | None | Only the service view |
 
 ## What it costs

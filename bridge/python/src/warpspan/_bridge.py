@@ -63,6 +63,11 @@ def _load(path: str) -> ctypes.PyDLL:
     lib.warpspan_set_span.restype = None
     lib.warpspan_get_span.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.warpspan_get_span.restype = ctypes.c_int
+    try:
+        lib.warpspan_span_parent.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+        lib.warpspan_span_parent.restype = None
+    except AttributeError:  # libraries older than parent spans
+        pass
     abi = lib.warpspan_abi_version()
     if abi != _ABI_VERSION:
         raise RuntimeError(f"{path}: ABI version {abi}, bridge expects {_ABI_VERSION}")
@@ -73,6 +78,8 @@ class _WarpspanRuntimeContext(_RuntimeContext):
     def __init__(self, inner: _RuntimeContext, lib: ctypes.PyDLL) -> None:
         self._inner = inner
         self._set_span = lib.warpspan_set_span
+        # Lets the agent count a span's kernels in its parent spans too.
+        self._span_parent = getattr(lib, "warpspan_span_parent", None)
 
     def attach(self, context: Any) -> Any:
         token = self._inner.attach(context)
@@ -98,6 +105,16 @@ class _WarpspanRuntimeContext(_RuntimeContext):
                 if tag and getattr(_tagged, "span_id", 0) != sc.span_id and span.is_recording():
                     span.set_attribute(_PROFILE_ID_ATTR, format(sc.span_id, "016x"))
                     _tagged.span_id = sc.span_id
+                    # SDK spans know their parent; a remote one is another service's.
+                    parent = getattr(span, "parent", None)
+                    if (
+                        self._span_parent is not None
+                        and parent is not None
+                        and parent.is_valid
+                        and not parent.is_remote
+                        and parent.trace_id == sc.trace_id
+                    ):
+                        self._span_parent(trace_id, span_id, parent.span_id.to_bytes(8, "big"))
             else:
                 self._set_span(None, None)
                 if _watcher_id is not None:

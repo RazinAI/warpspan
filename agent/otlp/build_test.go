@@ -282,10 +282,19 @@ func TestBuildRequestsChunks(t *testing.T) {
 		t.Fatalf("got %d requests", len(reqs))
 	}
 	total := 0
+	// Pyroscope keeps one profile per series and timestamp: the chunks of one
+	// process must not share a time.
+	times := map[string]bool{}
 	for _, r := range reqs {
 		if len(r.ResourceProfiles) != 1 {
 			t.Fatal("one process per request")
 		}
+		key := r.ResourceProfiles[0].Resource.Attributes[0].Value.GetStringValue() + "@" +
+			time.Unix(0, int64(r.ResourceProfiles[0].ScopeProfiles[0].Profiles[0].TimeUnixNano)).String()
+		if times[key] {
+			t.Fatalf("two chunks of one process share timestamp %s", key)
+		}
+		times[key] = true
 		p := r.ResourceProfiles[0].ScopeProfiles[0].Profiles
 		if len(p) != 2 || len(p[0].Samples) > MaxSamplesPerProfile {
 			t.Fatalf("request has %d profiles, %d samples", len(p), len(p[0].Samples))
@@ -340,6 +349,46 @@ func TestBuildNvtxTimes(t *testing.T) {
 			if byType[typ][stack] != v {
 				t.Fatalf("%s %s = %d, want %d (all: %v)", typ, stack, byType[typ][stack], v, byType)
 			}
+		}
+	}
+}
+
+// A span's NVTX range time sits under its own root in span_gpu_time.
+func TestBuildSpanNvtxRoot(t *testing.T) {
+	start := time.Unix(1700000000, 0)
+	k := collect.Key{Device: collect.NvtxDevice, SpanID: [8]byte{1}, TraceID: [16]byte{1},
+		Labels: "infer batch" + collect.LabelSep + "gather batch"}
+	s := &collect.Snapshot{Start: start, End: start.Add(time.Second), Processes: []collect.ProcessSnapshot{{
+		Process:     &collect.Process{PID: 1, Resource: []collect.Attr{{Key: "service.name", Value: "argus"}}},
+		SpanSamples: map[collect.Key]collect.Stat{k: {Count: 1, TotalNs: 13000}},
+	}}}
+	req := Build(s, Options{})
+	d := req.Dictionary
+	smp := req.ResourceProfiles[0].ScopeProfiles[0].Profiles[0].Samples[0]
+	var frames []string
+	for _, li := range d.StackTable[smp.StackIndex].LocationIndices {
+		frames = append(frames, d.StringTable[d.FunctionTable[d.LocationTable[li].Lines[0].FunctionIndex].NameStrindex])
+	}
+	if got := strings.Join(frames, "|"); got != "gather batch|infer batch|"+SpanNvtxRoot {
+		t.Fatalf("stack (leaf first) %q", got)
+	}
+}
+
+// Chunk times stay inside the interval, also for a very short one.
+func TestChunkTimesStayInInterval(t *testing.T) {
+	start := time.Unix(1700000000, 0)
+	n := 2*MaxSamplesPerProfile + 1
+	samples := make(map[collect.Key]collect.Stat, n)
+	for i := 0; i < n; i++ {
+		samples[collect.Key{Name: "k", SpanID: [8]byte{byte(i), byte(i >> 8), 1}}] = collect.Stat{Count: 1, TotalNs: 1}
+	}
+	end := start.Add(time.Millisecond)
+	s := &collect.Snapshot{Start: start, End: end, Processes: []collect.ProcessSnapshot{{
+		Process: &collect.Process{PID: 1, Resource: []collect.Attr{{Key: "service.name", Value: "a"}}}, Samples: samples}}}
+	for _, r := range BuildRequests(s, Options{}) {
+		p := r.ResourceProfiles[0].ScopeProfiles[0].Profiles[0]
+		if ts := int64(p.TimeUnixNano); ts < start.UnixNano() || ts >= end.UnixNano() || p.DurationNano > uint64(time.Millisecond) {
+			t.Fatalf("chunk at %d, duration %d: outside [%d, %d)", ts, p.DurationNano, start.UnixNano(), end.UnixNano())
 		}
 	}
 }

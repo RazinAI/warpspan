@@ -165,8 +165,12 @@ func flush(ctx context.Context, log *slog.Logger, c *collect.Collector, g *group
 	}
 	var kernels, linked, unlinkedByCap int64
 	var dropped uint64
+	var stagesDropped int64
 	for _, p := range raw.Processes {
 		for k, st := range p.Samples {
+			if k.IsNvtx() { // a span's NVTX range time, not kernels
+				continue
+			}
 			kernels += st.Count
 			if k.Linked() {
 				linked += st.Count
@@ -174,6 +178,7 @@ func flush(ctx context.Context, log *slog.Logger, c *collect.Collector, g *group
 		}
 		dropped += p.Dropped
 		unlinkedByCap += p.Unlinked
+		stagesDropped += p.StagesDropped
 	}
 	var spanRows, serviceRows, nvtxRows int
 	for _, p := range snap.Processes {
@@ -183,7 +188,7 @@ func flush(ctx context.Context, log *slog.Logger, c *collect.Collector, g *group
 	}
 	log.Info("interval", "processes", len(raw.Processes), "kernels", kernels, "linked_to_spans", linked,
 		"dropped", dropped, "unlinked_over_cap", unlinkedByCap, "spans", gstats.Spans, "span_groups", gstats.Groups,
-		"exemplars", gstats.Exemplars, "spans_held", gstats.HeldBack, "service_rows", serviceRows, "span_rows", spanRows, "nvtx_rows", nvtxRows)
+		"exemplars", gstats.Exemplars, "spans_held", gstats.HeldBack, "service_rows", serviceRows, "span_rows", spanRows, "parent_rows", gstats.ParentRows, "nvtx_rows", nvtxRows, "stages_dropped", stagesDropped)
 	if exp == nil {
 		return
 	}

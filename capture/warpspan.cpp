@@ -41,6 +41,7 @@
 #include <nvtx3/nvToolsExt.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdarg>
@@ -312,12 +313,107 @@ struct NvtxFrame {
   uint32_t path;
   uint64_t start_ns;  // clock at push
   uint64_t child_ns;  // time spent in ranges pushed inside this one (popped)
+  uint64_t span_id;   // span current at push (its span_id bytes), 0 if none
+  // Stage time of other (child) spans' stages nested inside this one: left
+  // out of this span's stage, or the parent span counts it twice once the
+  // child's rows are added to it.
+  uint64_t other_stage_ns;
 };
+
+// Off when WARPSPAN_DISABLE is set, CUPTI couldn't start, or in a forked
+// child: then the per-span stores aren't filled at all.
+std::atomic<bool> g_collect_off{false};
 
 uint64_t monotonic_ns() {
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return static_cast<uint64_t>(ts.tv_sec) * 1000000000u + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+// A span's stages (its outermost NVTX ranges) are also counted per (span,
+// path): in a small per-thread table (no lock), moved to a shared store when
+// it fills, is a second old, or the thread's span changes, and sent by the
+// background thread. Entries of a thread that exits before that are lost.
+struct SpanRange {
+  uint64_t w[3];  // the span: trace_id[16], span_id[8]
+  uint32_t path;
+  uint64_t ranges, ns;
+};
+constexpr int kThreadSpanRanges = 16;
+constexpr size_t kMaxPendingSpanRanges = 1u << 17;
+constexpr size_t kMaxPendingBeforeInit = 4096;  // before CUDA starts there is no sender
+constexpr uint64_t kThreadTableMaxAgeNs = 1000000000;
+
+struct ThreadSpanRanges {  // trivially destructible: safe in exit-time pops
+  SpanRange r[kThreadSpanRanges];
+  int n;
+  uint64_t first_ns;  // when the oldest entry was added
+};
+thread_local ThreadSpanRanges t_span_ranges;
+
+struct SpanRangeStore {
+  std::mutex mu;
+  std::vector<SpanRange> pending;
+  std::atomic<uint64_t> dropped{0};
+};
+
+std::atomic<SpanRangeStore *> g_span_ranges{nullptr};  // for readers that mustn't create it
+
+// Never freed. The lock is held only to append or swap a vector; it is held
+// across fork() so a child never inherits it locked. Created at
+// initialisation (under the init locks) or by the first span stage.
+SpanRangeStore *span_range_store() {
+  static SpanRangeStore *s = [] {
+    auto *st = new (std::nothrow) SpanRangeStore();
+    if (st) {
+      pthread_atfork([] { span_range_store()->mu.lock(); }, [] { span_range_store()->mu.unlock(); },
+                     [] {
+                       g_collect_off.store(true);  // a child can't send
+                       span_range_store()->mu.unlock();
+                     });
+      g_span_ranges.store(st, std::memory_order_release);
+    }
+    return st;
+  }();
+  return s;
+}
+
+bool collecting();
+bool g_ready_for_stores();
+
+// Moves this thread's table to the store.
+void flush_thread_span_ranges() {
+  ThreadSpanRanges &t = t_span_ranges;
+  if (t.n == 0) return;
+  if (SpanRangeStore *st = collecting() ? span_range_store() : nullptr) {
+    std::lock_guard<std::mutex> lock(st->mu);
+    const size_t cap = g_ready_for_stores() ? kMaxPendingSpanRanges : kMaxPendingBeforeInit;
+    if (st->pending.size() + t.n <= cap)
+      st->pending.insert(st->pending.end(), t.r, t.r + t.n);
+    else
+      st->dropped.fetch_add(t.n, std::memory_order_relaxed);
+  }
+  t.n = 0;
+}
+
+void record_span_range(const SpanCtx &span, uint32_t path, uint64_t ns, uint64_t now) {
+  ThreadSpanRanges &t = t_span_ranges;
+  bool found = false;
+  for (int i = 0; i < t.n && !found; i++) {
+    SpanRange &r = t.r[i];
+    if (r.path == path && r.w[2] == span.w[2] && r.w[0] == span.w[0] && r.w[1] == span.w[1]) {
+      r.ranges++;
+      r.ns += ns;
+      found = true;
+    }
+  }
+  if (!found) {
+    if (t.n == kThreadSpanRanges) flush_thread_span_ranges();
+    if (t.n == 0) t.first_ns = now;
+    t.r[t.n++] = SpanRange{{span.w[0], span.w[1], span.w[2]}, path, 1, ns};
+  }
+  // A span that stays current (a training loop) still gets its stages sent.
+  if (now - t.first_ns > kThreadTableMaxAgeNs) flush_thread_span_ranges();
 }
 
 // Adds one popped range to its path's counters: two relaxed atomic adds.
@@ -374,7 +470,7 @@ int nvtx_push(const void *domain, const char *text, size_t len) {
   const uint32_t parent = s.depth ? s.f[s.depth - 1].path : kRootPath;
   if (len == 0) text = "(unnamed range)", len = std::strlen(text);
   const uint32_t id = intern_label(parent, text, len);
-  s.f[s.depth++] = NvtxFrame{domain, id, monotonic_ns(), 0};
+  s.f[s.depth++] = NvtxFrame{domain, id, monotonic_ns(), 0, t_span.valid() ? t_span.w[2] : 0, 0};
   t_path = id;
   return s.depth - 1;
 }
@@ -399,7 +495,22 @@ int nvtx_pop(const void *domain) {
   uint64_t over = 0;
   if (i + 1 < s.depth) over = std::min(dur, now > s.f[i + 1].start_ns ? now - s.f[i + 1].start_ns : 0);
   const uint64_t inside = s.f[i].child_ns + over;
-  record_range(s.f[i].path, dur > inside ? dur - inside : 0);
+  const uint64_t self = dur > inside ? dur - inside : 0;
+  record_range(s.f[i].path, self);
+  // Per span, only the span's stages: ranges pushed and popped while it was
+  // current, directly inside it (not inside another of its ranges), with
+  // their whole duration. Nested detail is in the per-path totals above.
+  if (t_span.valid() && s.f[i].span_id == t_span.w[2] && s.f[i].path != kRootPath &&
+      (i == 0 || s.f[i - 1].span_id != s.f[i].span_id) && collecting()) {
+    const uint64_t whole = dur - over;
+    record_span_range(t_span, s.f[i].path, whole > s.f[i].other_stage_ns ? whole - s.f[i].other_stage_ns : 0, now);
+    // Inside another span's stage: tell that stage to leave this time out.
+    if (i > 0 && s.f[i - 1].span_id != 0) {
+      int j = i - 1;
+      while (j > 0 && s.f[j - 1].span_id == s.f[i - 1].span_id) j--;
+      s.f[j].other_stage_ns += whole;
+    }
+  }
   if (i > 0) s.f[i - 1].child_ns += dur - over;
   // Ranges of other domains above the popped one get re-parented.
   for (int j = i; j + 1 < s.depth; j++) {
@@ -587,6 +698,13 @@ State *g = nullptr;
 // Set once InitializeInjection has finished. CUPTI callbacks can only run after
 // start_cupti, but warpspan_flush can be called from any thread at any time.
 std::atomic<bool> g_ready{false};
+
+bool g_ready_for_stores() { return g_ready.load(std::memory_order_acquire); }
+
+bool collecting() {
+  if (g_collect_off.load(std::memory_order_relaxed)) return false;
+  return !(g_ready.load(std::memory_order_acquire) && g->disabled.load(std::memory_order_relaxed));
+}
 
 // --- socket (out_mu held) ---------------------------------------------------
 
@@ -878,6 +996,141 @@ void send_nvtx_times() {
   send_nvtx_msg(L, m);
 }
 
+// --- span parents --------------------------------------------------------------
+//
+// Span -> parent edges from warpspan_span_parent, kept from the first call
+// (spans often start before CUDA does) and sent by the background thread.
+// Bounded; past it edges are dropped, and their kernels count in their own
+// span only.
+
+constexpr size_t kMaxPendingEdges = 1u << 16;
+using Edge = std::array<uint64_t, 4>;  // trace_id[16], span_id[8], parent_span_id[8]
+
+struct Edges {
+  std::mutex mu;
+  std::vector<Edge> pending;
+  std::atomic<uint64_t> dropped{0};
+};
+
+std::atomic<Edges *> g_edges{nullptr};  // for readers that mustn't create it
+
+// Never freed: bridges may call in during exit. Lock held across fork().
+Edges *edges_store() {
+  static Edges *e = [] {
+    auto *st = new (std::nothrow) Edges();
+    if (st) {
+      pthread_atfork([] { edges_store()->mu.lock(); }, [] { edges_store()->mu.unlock(); },
+                     [] {
+                       g_collect_off.store(true);
+                       edges_store()->mu.unlock();
+                     });
+      g_edges.store(st, std::memory_order_release);
+    }
+    return st;
+  }();
+  return e;
+}
+
+// True if the agent is connected now. Senders check it first, so what is
+// pending waits for an agent (the stores are bounded) instead of being lost.
+bool agent_connected() {
+  std::lock_guard<std::mutex> lock(g->out_mu);
+  return g->fd >= 0;
+}
+
+void send_span_parents() {
+  Edges *store = g_edges.load(std::memory_order_acquire);
+  if (!g || !store || !agent_connected()) return;
+  std::vector<Edge> edges;
+  {
+    std::lock_guard<std::mutex> lock(store->mu);
+    edges.swap(store->pending);
+  }
+  constexpr size_t kPerMessage = (wire::kMaxMessage - wire::kHeaderSize - wire::kSpanParentsFixedSize) / wire::kSpanParentSize;
+  for (size_t lo = 0; lo < edges.size(); lo += kPerMessage) {
+    const size_t n = std::min(kPerMessage, edges.size() - lo);
+    Bytes msg;
+    msg.buf.reserve(wire::kHeaderSize + wire::kSpanParentsFixedSize + n * wire::kSpanParentSize);
+    put_header(msg, wire::kSpanParents, wire::kSpanParentsFixedSize + n * wire::kSpanParentSize);
+    msg.u32(static_cast<uint32_t>(n));
+    for (size_t i = lo; i < lo + n; i++) msg.raw(edges[i].data(), wire::kSpanParentSize);
+    std::lock_guard<std::mutex> lock(g->out_mu);
+    if (!send_locked(msg, /*wait=*/true)) store->dropped.fetch_add(n, std::memory_order_relaxed);
+  }
+}
+
+// Sends the per-span range times the threads have moved to the store. A
+// message that can't be sent is dropped (and counted).
+void send_span_ranges() {
+  SpanRangeStore *st = g_span_ranges.load(std::memory_order_acquire);
+  Labels *L = labels();
+  if (!g || !st || !L || !agent_connected()) return;
+  std::vector<SpanRange> ranges;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    ranges.swap(st->pending);
+  }
+  NvtxTimesMsg m;  // reuses the string and path tables
+  std::unordered_map<uint32_t, uint32_t> path_index;
+  uint32_t in_msg = 0;
+  auto flush = [&] {
+    if (m.record_count == 0) return;
+    Bytes msg;
+    const size_t payload_len = m.size() - wire::kHeaderSize;
+    put_header(msg, wire::kSpanNvtxTimes, payload_len);
+    msg.u32(m.string_count);
+    msg.u32(m.path_count);
+    msg.u32(m.record_count);
+    msg.raw(m.strings.buf.data(), m.strings.buf.size());
+    msg.raw(m.paths.buf.data(), m.paths.buf.size());
+    msg.raw(m.records.buf.data(), m.records.buf.size());
+    bool sent;
+    {
+      std::lock_guard<std::mutex> lock(g->out_mu);
+      sent = send_locked(msg, /*wait=*/true);
+    }
+    if (!sent) st->dropped.fetch_add(in_msg, std::memory_order_relaxed);
+    m = NvtxTimesMsg{};
+    path_index.clear();
+    in_msg = 0;
+  };
+  LabelChain chain;
+  for (const SpanRange &r : ranges) {
+    auto it = path_index.find(r.path);
+    size_t need = wire::kSpanNvtxRecordSize;
+    if (it == path_index.end()) {
+      label_chain(r.path, &chain);
+      if (chain.depth == 0) continue;
+      need += 2 + 4 * static_cast<size_t>(chain.depth);
+      for (int i = 0; i < chain.depth; i++)
+        if (!m.string_index.count(chain.text[i])) need += 2 + chain.len[i];
+    }
+    if (m.size() + need > wire::kMaxMessage) {
+      flush();
+      it = path_index.end();
+      label_chain(r.path, &chain);
+    }
+    uint32_t pidx;
+    if (it != path_index.end()) {
+      pidx = it->second;
+    } else {
+      uint32_t idx[wire::kMaxNvtxDepth];
+      for (int i = 0; i < chain.depth; i++) idx[i] = m.add_string(chain.text[i], chain.len[i]);
+      m.paths.u16(static_cast<uint16_t>(chain.depth));
+      for (int i = 0; i < chain.depth; i++) m.paths.u32(idx[i]);
+      pidx = m.path_count++;
+      path_index.emplace(r.path, pidx);
+    }
+    m.records.raw(r.w, sizeof r.w);
+    m.records.u32(pidx);
+    m.records.u64(r.ranges);
+    m.records.u64(r.ns);
+    m.record_count++;
+    in_msg++;
+  }
+  flush();
+}
+
 void debug_kernel(const char *name, uint64_t start, uint64_t end, uint32_t corr, uint32_t device,
                   const SpanCtx &span, bool linked, uint32_t path) {
   char ids[80] = "trace_id=- span_id=-";  // linked: 9 + 32 + 9 + 16 + NUL = 67 bytes
@@ -1021,7 +1274,9 @@ void *flush_thread_main(void *) {
       connect_locked();
     }
     flush_activity(0);
+    send_span_parents();
     send_nvtx_times();
+    send_span_ranges();
     timespec ts{kFlushIntervalMs / 1000, (kFlushIntervalMs % 1000) * 1000000L};
     nanosleep(&ts, nullptr);
   }
@@ -1056,10 +1311,19 @@ void on_exit() {
     cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
     g->disabled.store(true);
   }
+  flush_thread_span_ranges();  // the exiting thread's own
+  send_span_parents();
   send_nvtx_times();
+  send_span_ranges();
   log("exiting: %llu kernels, %llu linked to spans, %llu dropped, %llu not sent (no agent)",
       static_cast<unsigned long long>(g->kernels.load()), static_cast<unsigned long long>(g->kernels_linked.load()),
       static_cast<unsigned long long>(g->dropped.load()), static_cast<unsigned long long>(g->unsent.load()));
+  if (SpanRangeStore *st = g_span_ranges.load(); st && st->dropped.load() > 0)
+    log("%llu per-span NVTX range times dropped (agent busy or too many at once)",
+        static_cast<unsigned long long>(st->dropped.load()));
+  if (Edges *e = g_edges.load(); e && e->dropped.load() > 0)
+    log("%llu span parent links dropped (agent busy or too many at once)",
+        static_cast<unsigned long long>(e->dropped.load()));
   if (Labels *L = labels(); L && L->dropped.load() > 0)
     log("%llu NVTX range pushes recorded as \"(more NVTX labels)\": more than %u distinct label paths",
         static_cast<unsigned long long>(L->dropped.load()), L->max_paths - 1);
@@ -1087,7 +1351,77 @@ WARPSPAN_EXPORT void warpspan_set_span(const uint8_t *trace_id, const uint8_t *s
     std::memcpy(&s.w[0], trace_id, 16);
     std::memcpy(&s.w[2], span_id, 8);
   }
-  t_span = s.valid() ? s : SpanCtx{};
+  if (!s.valid()) s = SpanCtx{};
+  if (s.w[2] != t_span.w[2] || s.w[0] != t_span.w[0] || s.w[1] != t_span.w[1]) flush_thread_span_ranges();
+  t_span = s;
+}
+
+WARPSPAN_EXPORT void warpspan_span_parent(const uint8_t *trace_id, const uint8_t *span_id,
+                                          const uint8_t *parent_span_id) {
+  if (!trace_id || !span_id || !parent_span_id || !collecting()) return;  // disabled, exiting, a forked child
+  Edges *store = edges_store();
+  if (!store) return;
+  Edge e;
+  std::memcpy(e.data(), trace_id, 16);
+  std::memcpy(e.data() + 2, span_id, 8);
+  std::memcpy(e.data() + 3, parent_span_id, 8);
+  if ((e[0] | e[1]) == 0 || e[2] == 0 || e[3] == 0 || e[2] == e[3]) return;
+  // Bridges call this when a span becomes current, which can repeat (asyncio
+  // switches back and forth): skip the edge this thread sent last.
+  thread_local uint64_t last_span = 0;
+  if (e[2] == last_span) return;
+  std::lock_guard<std::mutex> lock(store->mu);
+  if (store->pending.size() >= (g_ready_for_stores() ? kMaxPendingEdges : kMaxPendingBeforeInit)) {
+    store->dropped.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  store->pending.push_back(e);
+  last_span = e[2];
+}
+
+// For tests: per-span range times moved to the store and not yet sent, one
+// "<span_id hex> outer > inner<TAB>ranges<TAB>ns" line each.
+WARPSPAN_EXPORT int warpspan_span_nvtx_pending(char *buf, size_t size) {
+  SpanRangeStore *st = span_range_store();
+  if (!st || !labels()) return -1;
+  std::vector<SpanRange> copy;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    copy = st->pending;
+  }
+  if (buf && size) buf[0] = '\0';
+  size_t o = 0;
+  LabelChain chain;
+  for (const SpanRange &r : copy) {
+    uint8_t sid[8];
+    std::memcpy(sid, &r.w[2], 8);
+    char line[64];
+    std::snprintf(line, sizeof line, "%02x%02x%02x%02x%02x%02x%02x%02x ", sid[0], sid[1], sid[2], sid[3], sid[4],
+                  sid[5], sid[6], sid[7]);
+    label_chain(r.path, &chain);
+    for (int i = 0; buf && i <= chain.depth + 1 && o + 1 < size; i++) {
+      int w = i == 0 ? std::snprintf(buf + o, size - o, "%s", line)
+              : i <= chain.depth
+                  ? std::snprintf(buf + o, size - o, "%s%.*s", i > 1 ? " > " : "", static_cast<int>(chain.len[i - 1]),
+                                  chain.text[i - 1])
+                  : std::snprintf(buf + o, size - o, "\t%llu\t%llu\n", static_cast<unsigned long long>(r.ranges),
+                                  static_cast<unsigned long long>(r.ns));
+      if (w < 0) break;
+      o = std::min(size - 1, o + static_cast<size_t>(w));
+    }
+  }
+  return static_cast<int>(copy.size());
+}
+
+// For tests: copies up to max pending edges (32 bytes each: trace_id, span_id,
+// parent_span_id) to out without removing them. Returns how many are pending.
+WARPSPAN_EXPORT int warpspan_span_parents_pending(uint8_t *out, size_t max) {
+  Edges *store = edges_store();
+  if (!store) return -1;
+  std::lock_guard<std::mutex> lock(store->mu);
+  for (size_t i = 0; out && i < std::min(max, store->pending.size()); i++)
+    std::memcpy(out + 32 * i, store->pending[i].data(), 32);
+  return static_cast<int>(store->pending.size());
 }
 
 WARPSPAN_EXPORT int warpspan_get_span(uint8_t *trace_id, uint8_t *span_id) {
@@ -1104,6 +1438,10 @@ WARPSPAN_EXPORT void warpspan_flush(void) {
     connect_locked();
   }
   flush_activity(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
+  flush_thread_span_ranges();  // the calling thread's
+  send_span_parents();
+  send_nvtx_times();
+  send_span_ranges();
 }
 
 namespace {
@@ -1124,7 +1462,9 @@ int on_python_context_switch(int event, void *) {
     }
     g_py.dec_ref(value);
   }
-  t_span = s.valid() ? s : SpanCtx{};
+  if (!s.valid()) s = SpanCtx{};
+  if (s.w[2] != t_span.w[2] || s.w[0] != t_span.w[0] || s.w[1] != t_span.w[1]) flush_thread_span_ranges();
+  t_span = s;
   g_py.set_raised_exception(exception);  // also drops any error raised above
   return 0;
 }
@@ -1145,6 +1485,7 @@ WARPSPAN_EXPORT int InitializeInjection(void) {
 
   g_quiet = env_true("WARPSPAN_QUIET");
   if (env_true("WARPSPAN_DISABLE")) {
+    g_collect_off.store(true);
     log("disabled by WARPSPAN_DISABLE");
     return 1;
   }
@@ -1174,10 +1515,13 @@ WARPSPAN_EXPORT int InitializeInjection(void) {
   if (!start_cupti(&subscriber)) {
     log("CUPTI setup failed; profiling disabled for pid %d", static_cast<int>(getpid()));
     g->disabled.store(true);
+    g_collect_off.store(true);
     return 1;
   }
   pthread_atfork(nullptr, nullptr, on_fork_child);
   std::atexit(on_exit);
+  edges_store();  // created here, not first inside a bridge call racing a fork()
+  span_range_store();
   if (!start_flush_thread()) log("could not start background thread; kernels are sent only when buffers fill");
 
   g_ready.store(true, std::memory_order_release);
@@ -1204,7 +1548,10 @@ WARPSPAN_EXPORT int InitializeInjectionNvtx2(NvtxGetExportTableFunc_t get_export
     first = false;
     g_quiet = env_true("WARPSPAN_QUIET");
     disabled = env_true("WARPSPAN_DISABLE");
+    if (disabled) g_collect_off.store(true);
     if (!disabled) {
+      edges_store();
+      span_range_store();
       auto *store = new (std::nothrow) Labels();
       if (store) {
         if (const char *v = std::getenv("WARPSPAN_NVTX_MAX_LABELS")) {

@@ -29,6 +29,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sort"
+	"time"
 
 	collectorpb "go.opentelemetry.io/proto/otlp/collector/profiles/v1development"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
@@ -56,6 +57,11 @@ const (
 	NvtxPeriodType      = "nvtx"
 	NvtxTimeSampleType  = "nvtx_time"
 	NvtxCountSampleType = "nvtx_ranges"
+
+	// SpanNvtxRoot is the root frame of a span's NVTX range times in
+	// span_gpu_time, next to the cuda:<device> roots of its kernels. It is
+	// thread (wall) time, not GPU time.
+	SpanNvtxRoot = "cpu (NVTX ranges)"
 )
 
 // MaxSamplesPerProfile bounds the samples in one profile message. Pyroscope's
@@ -67,11 +73,17 @@ const MaxSamplesPerProfile = 15000
 // BuildRequests splits a snapshot into export requests of at most
 // MaxSamplesPerProfile samples each (one or more per process), so no request
 // comes near gRPC's common 4 MiB message limit however high the collector's
-// sample cap is. A span's samples can land in different requests; Pyroscope
-// merges profiles of the same series and time at query time.
+// sample cap is. A span's samples can land in different requests, which
+// Pyroscope adds up at query time; it keeps only one profile per series and
+// timestamp, though, so the chunks of a process get distinct times (see
+// chunkStep).
 func BuildRequests(s *collect.Snapshot, opts Options) []*collectorpb.ExportProfilesServiceRequest {
 	var reqs []*collectorpb.ExportProfilesServiceRequest
 	for _, ps := range s.Processes {
+		// Pyroscope keeps one profile per series and timestamp: chunks of the
+		// same process (same series) each get their own time.
+		chunkNo := 0
+		step := chunkStep(s)
 		for _, view := range []struct {
 			samples map[collect.Key]collect.Stat
 			kind    int
@@ -96,7 +108,9 @@ func BuildRequests(s *collect.Snapshot, opts Options) []*collectorpb.ExportProfi
 				case viewNvtx:
 					chunk.NvtxSamples = part
 				}
-				one := &collect.Snapshot{Start: s.Start, End: s.End, Processes: []collect.ProcessSnapshot{chunk}}
+				one := &collect.Snapshot{Start: s.Start.Add(time.Duration(chunkNo) * step), End: s.End,
+					Processes: []collect.ProcessSnapshot{chunk}}
+				chunkNo++
 				if req := Build(one, opts); req != nil {
 					reqs = append(reqs, req)
 				}
@@ -112,6 +126,12 @@ const (
 	viewNvtx
 )
 
+// chunkStep spaces the chunks of one process: 1 ms, or less for very short
+// intervals, so up to 1024 chunks stay inside the interval.
+func chunkStep(s *collect.Snapshot) time.Duration {
+	return max(min(time.Millisecond, s.End.Sub(s.Start)/1024), time.Nanosecond)
+}
+
 // Options control how profiles are built.
 type Options struct {
 	ScopeVersion string
@@ -123,7 +143,7 @@ func Build(s *collect.Snapshot, opts Options) *collectorpb.ExportProfilesService
 	d := newDict()
 	req := &collectorpb.ExportProfilesServiceRequest{Dictionary: d.d}
 	start := uint64(s.Start.UnixNano())
-	duration := uint64(s.End.Sub(s.Start).Nanoseconds())
+	duration := uint64(max(s.End.Sub(s.Start), 0).Nanoseconds())
 	frames := map[string]string{} // kernel name -> frame; many samples share a kernel
 
 	for _, ps := range s.Processes {
@@ -173,9 +193,11 @@ type valueType struct {
 // profiles builds one profile per value type from samples, split so none has
 // more than MaxSamplesPerProfile samples: Pyroscope rejects a whole profile
 // above max_profile_stacktrace_samples (16000 by default). Chunks follow key
-// order, so one span can span two profiles; that relies on Pyroscope merging
-// profiles of the same series and time. nvtx samples have only labels: their
-// stack is the NVTX ranges, without kernel or device frames.
+// order, so one span can span two profiles; each chunk gets its own time
+// (start + n ns), since Pyroscope keeps one profile per series and timestamp.
+// BuildRequests already splits, so this only matters for direct Build calls.
+// nvtx samples have only labels: their stack is the NVTX ranges, without
+// kernel or device frames.
 func (d *dict) profiles(samples map[collect.Key]collect.Stat, frames map[string]string, types []valueType,
 	nvtx bool, start, duration uint64) []*profilespb.Profile {
 	if len(samples) == 0 {
@@ -192,14 +214,18 @@ func (d *dict) profiles(samples map[collect.Key]collect.Stat, frames map[string]
 		if i%MaxSamplesPerProfile == 0 {
 			cur = make([]*profilespb.Profile, len(types))
 			for t, vt := range types {
-				cur[t] = d.newProfile(vt.sampleType, vt.unit, vt.periodType, start, duration)
+				cur[t] = d.newProfile(vt.sampleType, vt.unit, vt.periodType, start+uint64(i/MaxSamplesPerProfile), duration)
 			}
 			out = append(out, cur...)
 		}
 		st := samples[k]
 		labels := k.LabelList()
 		stackFrames := make([]string, 0, len(labels)+2)
-		if !nvtx {
+		spanNvtx := k.IsNvtx() // a span's NVTX range time, in the span view
+		switch {
+		case spanNvtx && k.Name != "": // grouped mode: the span's own row
+			stackFrames = append(stackFrames, k.Name)
+		case !nvtx && !spanNvtx:
 			frame, ok := frames[k.Name]
 			if !ok {
 				frame = kernelFrame(k.Name)
@@ -210,7 +236,10 @@ func (d *dict) profiles(samples map[collect.Key]collect.Stat, frames map[string]
 		for j := len(labels) - 1; j >= 0; j-- {
 			stackFrames = append(stackFrames, labels[j])
 		}
-		if !nvtx {
+		switch {
+		case spanNvtx:
+			stackFrames = append(stackFrames, SpanNvtxRoot)
+		case !nvtx:
 			stackFrames = append(stackFrames, fmt.Sprintf("cuda:%d", k.Device))
 		}
 		stack := d.stack(stackFrames)

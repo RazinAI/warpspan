@@ -16,6 +16,7 @@ That call is a memory write into a thread-local, a few nanoseconds. The bridge n
 - Publish the span when it becomes current and the parent (or nothing) when it ends.
 - Publish only spans that are valid, sampled and local. Clear the span otherwise.
 - Set `pyroscope.profile.id` to the span ID, in lowercase hex, once per span. Grafana needs it for the "Profiles for this span" button.
+- Report each span's parent with `warpspan_span_parent`, when the language's API makes it known, so parent spans show what their children ran. The Python and C++ bridges do; Go, Java and Rust don't yet, and there a parent span has a profile only for kernels launched while it was itself the current span.
 - Load the same file CUDA loads, from `CUDA_INJECTION64_PATH`. A different copy has its own thread-local and nothing gets linked.
 - Never break the app: when the library is missing or has another ABI version, do nothing and say why.
 

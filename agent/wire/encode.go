@@ -154,3 +154,33 @@ func EncodeNvtxTimes(t *NvtxTimes) []byte {
 	}
 	return append(header(TypeNvtxTimes, t.PID, len(p)), p...)
 }
+
+// EncodeSpanParents encodes a SpanParents message.
+func EncodeSpanParents(p *SpanParents) []byte {
+	b := le.AppendUint32(nil, uint32(len(p.Links)))
+	for _, l := range p.Links {
+		b = append(b, l.TraceID[:]...)
+		b = append(b, l.SpanID[:]...)
+		b = append(b, l.ParentID[:]...)
+	}
+	return append(header(TypeSpanParents, p.PID, len(b)), b...)
+}
+
+// EncodeSpanNvtxTimes encodes a SpanNvtxTimes message, one path per range.
+func EncodeSpanNvtxTimes(t *SpanNvtxTimes) []byte {
+	plain := &NvtxTimes{PID: t.PID}
+	for _, r := range t.Ranges {
+		plain.Ranges = append(plain.Ranges, r.NvtxRange)
+	}
+	m := EncodeNvtxTimes(plain) // same tables; records differ
+	recStart := len(m) - len(t.Ranges)*NvtxRecordSize
+	p := append([]byte(nil), m[HeaderSize:recStart]...)
+	for i, r := range t.Ranges {
+		p = append(p, r.TraceID[:]...)
+		p = append(p, r.SpanID[:]...)
+		p = le.AppendUint32(p, uint32(i))
+		p = le.AppendUint64(p, r.Ranges)
+		p = le.AppendUint64(p, r.SelfNs)
+	}
+	return append(header(TypeSpanNvtxTimes, t.PID, len(p)), p...)
+}

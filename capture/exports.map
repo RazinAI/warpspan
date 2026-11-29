@@ -7,6 +7,9 @@
     warpspan_abi_version;
     warpspan_set_span;
     warpspan_get_span;
+    warpspan_span_parent;
+    warpspan_span_parents_pending;
+    warpspan_span_nvtx_pending;
     warpspan_flush;
     warpspan_python_watch;
     InitializeInjectionNvtx2;

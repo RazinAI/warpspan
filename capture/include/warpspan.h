@@ -34,6 +34,16 @@ void warpspan_set_span(const uint8_t *trace_id, const uint8_t *span_id);
 int warpspan_get_span(uint8_t *trace_id, uint8_t *span_id);
 
 /*
+ * Report that span span_id (in trace trace_id) is a child of parent_span_id,
+ * a local span of the same trace. Call it when the span becomes current
+ * (repeats are cheap). The agent then counts the kernels of a span in its
+ * parent spans too, so a parent's profile shows everything below it. Doesn't
+ * change the current span. Added after ABI version 1 was published: look it up
+ * as an optional symbol.
+ */
+void warpspan_span_parent(const uint8_t *trace_id, const uint8_t *span_id, const uint8_t *parent_span_id);
+
+/*
  * Hand all records of finished kernels to the agent now, as the library does at
  * exit through atexit(), which runtimes such as Go skip. Synchronise the GPU
  * first: kernels still running are not included. Records are dropped, as

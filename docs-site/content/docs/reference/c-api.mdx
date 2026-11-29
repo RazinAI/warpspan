@@ -13,6 +13,8 @@ void     warpspan_set_span(const uint8_t *trace_id, const uint8_t *span_id);
 int      warpspan_get_span(uint8_t *trace_id, uint8_t *span_id);
 void     warpspan_flush(void);
 int      warpspan_python_watch(const warpspan_python_api *api);
+void     warpspan_span_parent(const uint8_t *trace_id, const uint8_t *span_id,
+                              const uint8_t *parent_span_id);
 ```
 
 Load the library from `CUDA_INJECTION64_PATH` with `dlopen`. Because it's the same file, you get the copy CUDA loaded, with the same thread-local. Check `warpspan_abi_version()` against the version you were written for.
@@ -28,6 +30,10 @@ Copies the calling thread's span into the two buffers and returns 1, or returns 
 ### `warpspan_flush`
 
 Hands all records of finished kernels to the agent now, the way the library does at exit through `atexit`. Runtimes that skip `atexit`, such as Go, should call it before exiting. Synchronise the GPU first: kernels still running aren't included. Added after ABI version 1 was published, so look it up as an optional symbol.
+
+### `warpspan_span_parent`
+
+Reports that `span_id` (in `trace_id`) is a child of `parent_span_id`, a local span of the same trace. Call it when the span becomes current; a repeat right after the previous call for the same span on that thread is skipped. The library sends these links to the agent, which then counts a span's kernels and NVTX stages in all its ancestors too, so a parent span that launched nothing itself still has a profile. It doesn't change the current span. It takes a short lock, and links reported before CUDA initialises are kept and sent later. Optional symbol, like `warpspan_flush`.
 
 ### `warpspan_python_watch`
 

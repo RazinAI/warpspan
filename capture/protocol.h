@@ -18,6 +18,8 @@ enum MessageType : uint16_t {
   kHello = 1,    // process metadata, sent once per connection
   kKernels = 2,  // batch of kernel executions
   kNvtxTimes = 3,  // time spent inside NVTX ranges since the last message
+  kSpanParents = 4,  // span -> parent span, from the bridges
+  kSpanNvtxTimes = 5,  // NVTX range times per span
 };
 
 // Every message (one SOCK_SEQPACKET datagram):
@@ -49,6 +51,20 @@ constexpr uint32_t kNoPath = 0xFFFFFFFFu;
 // thread). Ranges still open are counted when they end.
 constexpr size_t kNvtxTimesFixedSize = 12;
 constexpr size_t kNvtxRecordSize = 20;
+
+// SpanParents payload (version 2):
+//   u32 count | count x (u8 trace_id[16] | u8 span_id[8] | u8 parent_span_id[8])
+// Sent for spans the bridges reported with warpspan_span_parent, so the agent
+// can count a span's kernels in its parent spans too.
+constexpr size_t kSpanParentsFixedSize = 4;
+constexpr size_t kSpanParentSize = 32;
+
+// SpanNvtxTimes payload (version 2): as NvtxTimes, but each record is for
+// the ranges that ended while a span was current on their thread:
+//   record_count x record: u8 trace_id[16] | u8 span_id[8] | u32 path_index | u64 ranges | u64 total_ns
+// total_ns is the stages' whole duration (nested ranges included), minus the
+// stages of other spans nested inside them.
+constexpr size_t kSpanNvtxRecordSize = 44;
 
 constexpr size_t kMaxStringLen = 2048;  // longer kernel names are truncated
 constexpr size_t kMaxLabelLen = 256;    // longer NVTX messages are truncated
