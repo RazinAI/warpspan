@@ -7,6 +7,8 @@ Warpspan records the CUDA kernels a process runs, tags each one with the OpenTel
 
 It works like auto-instrumentation. You don't change the app's code: you set environment variables when the process starts.
 
+The main view is the [timeline](/docs/timeline): every NVTX range and GPU kernel of the process over time, like Nsight Systems, kept continuously in short windows and shown in Grafana's Warpspan dashboard. Flame graphs add the totals over hours, and traces lead to the timeline of a slow request.
+
 ## What you see
 
 Take a request handler with three child spans: `preprocess`, `forward` and `postprocess`. With Warpspan, clicking `forward` in the trace view shows the GPU time it launched. The slowest spans, or every span with `--span-profiles=full`, show each kernel, for example `ampere_sgemm` and the GELU kernel; others show their total and the group of similar spans they belong to ([Span profiles and cost](/docs/span-profiles)).

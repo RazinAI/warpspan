@@ -42,8 +42,13 @@ services:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
       GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      # The Warpspan dashboard's timeline panel embeds the agent's timeline
+      # view in an iframe, which Grafana's HTML sanitizer would strip.
+      GF_PANELS_DISABLE_SANITIZE_HTML: "true"
     volumes:
       - ./grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
+      - ./grafana-dashboards.yaml:/etc/grafana/provisioning/dashboards/warpspan.yaml:ro
+      - ./grafana-dashboards:/var/lib/grafana/dashboards/warpspan:ro
     ports:
       - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
     depends_on: [pyroscope, tempo]
@@ -53,7 +58,14 @@ services:
     build:
       context: ..
       dockerfile: agent/Dockerfile
-    command: ["--socket=/var/run/warpspan/warpspan.sock", "--otlp-endpoint=http://otel-collector:4317"]
+    command: ["--socket=/var/run/warpspan/warpspan.sock", "--otlp-endpoint=http://otel-collector:4317",
+              "--timeline-listen=0.0.0.0:9099"]
     volumes:
       - ./run:/var/run/warpspan
+      - timeline:/var/lib/warpspan/timeline
+    ports:
+      - "127.0.0.1:9099:9099" # timeline view, embedded by the Warpspan dashboard
     depends_on: [otel-collector]
+
+volumes:
+  timeline:

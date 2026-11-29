@@ -1,0 +1,160 @@
+{
+  "uid": "warpspan",
+  "title": "Warpspan",
+  "tags": [
+    "warpspan",
+    "gpu"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 41,
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "refresh": "",
+  "templating": {
+    "list": [
+      {
+        "name": "service",
+        "label": "Service",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-pyroscope-datasource",
+          "uid": "pyroscope"
+        },
+        "query": {
+          "type": "labelValue",
+          "labelName": "service_name",
+          "profileTypeId": "gpu:gpu_time:nanoseconds:gpu:nanoseconds",
+          "refId": "service"
+        },
+        "refresh": 2,
+        "current": {},
+        "sort": 1
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "Timeline",
+      "description": "Every NVTX range and GPU kernel over time, like Nsight Systems: one row per label (expand a row to see what ran inside it, down to the GPU kernels), GPU rows per stream, and requests. Windows are kept every minute and around the slowest request; pick one above the timeline. Drag to zoom, W/A/S/D to move. The panel loads the agent at http://localhost:9099 from your browser; edit the panel if yours is elsewhere (for Kubernetes: kubectl port-forward pod/<agent-pod> 9099:9099).",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 26
+      },
+      "options": {
+        "mode": "html",
+        "content": "<iframe src=\"http://localhost:9099/view?service=${service:percentencode}&from=${__from}&to=${__to}\" style=\"width:100%;height:100%;border:0\"></iframe>"
+      }
+    },
+    {
+      "id": 2,
+      "type": "flamegraph",
+      "title": "Time in each stage (NVTX ranges, all threads)",
+      "description": "How long the app spent inside each NVTX range over the time range, summed over threads. Self time: a range's children are their own frames.",
+      "datasource": {
+        "type": "grafana-pyroscope-datasource",
+        "uid": "pyroscope"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 26,
+        "w": 12,
+        "h": 14
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-pyroscope-datasource",
+            "uid": "pyroscope"
+          },
+          "queryType": "profile",
+          "profileTypeId": "nvtx:nvtx_time:nanoseconds:nvtx:nanoseconds",
+          "labelSelector": "{service_name=\"$service\"}",
+          "groupBy": []
+        }
+      ],
+      "options": {}
+    },
+    {
+      "id": 3,
+      "type": "flamegraph",
+      "title": "GPU time by layer and kernel",
+      "description": "GPU time of every kernel over the time range, under the NVTX ranges it was launched in.",
+      "datasource": {
+        "type": "grafana-pyroscope-datasource",
+        "uid": "pyroscope"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 26,
+        "w": 12,
+        "h": 14
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-pyroscope-datasource",
+            "uid": "pyroscope"
+          },
+          "queryType": "profile",
+          "profileTypeId": "gpu:gpu_time:nanoseconds:gpu:nanoseconds",
+          "labelSelector": "{service_name=\"$service\"}",
+          "groupBy": []
+        }
+      ],
+      "options": {}
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "Slowest requests",
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "description": "Requests (root spans) in the time range, slowest first. Click a trace ID to open the trace.",
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 24,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "tempo",
+            "uid": "tempo"
+          },
+          "queryType": "traceql",
+          "query": "{resource.service.name=\"$service\" && nestedSetParent < 0}",
+          "limit": 50,
+          "tableType": "traces"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "Duration",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ],
+      "options": {
+        "showHeader": true
+      }
+    }
+  ]
+}

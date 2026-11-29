@@ -144,6 +144,29 @@ func TestSpanNvtxTimes(t *testing.T) {
 	}
 }
 
+func TestTimeline(t *testing.T) {
+	in := &Timeline{PID: 5, MonoNs: 100, GPUClockNs: 1_700_000_000_000_000_000, DroppedTotal: 2, Events: []TimelineEvent{
+		{TID: 11, Kind: EventRange, Labels: []string{"infer batch n=8", "enqueue"}, StartNs: 10, EndNs: 20, SpanID: [8]byte{1}},
+		{TID: 11, Kind: EventSpan, StartNs: 30, TraceID: [16]byte{9}, SpanID: [8]byte{2}},
+	}}
+	got, err := Decode(EncodeTimeline(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Events[0].LabelKey = strings.Join(in.Events[0].Labels, LabelSep)
+	if !reflect.DeepEqual(got, in) {
+		t.Fatalf("got %+v want %+v", got, in)
+	}
+}
+
+func TestKernelV3Fields(t *testing.T) {
+	in := &Kernels{PID: 1, Records: []Kernel{{Name: "k", Context: 1, Stream: 13, LaunchTID: 77, LaunchNs: 123}}}
+	got, err := Decode(EncodeKernels(in))
+	if err != nil || !reflect.DeepEqual(got, in) {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+}
+
 func TestUnknownType(t *testing.T) {
 	m := EncodeHello(&Hello{})
 	binary.LittleEndian.PutUint16(m[6:], 99)

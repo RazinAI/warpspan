@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/RazinAI/warpspan/agent/collect"
+	"github.com/RazinAI/warpspan/agent/timeline"
 	"github.com/RazinAI/warpspan/agent/wire"
 )
 
@@ -52,7 +53,11 @@ const MaxConns = 1024
 // Server reads from connected capture libraries.
 type Server struct {
 	Collector *collect.Collector
-	Log       *slog.Logger
+	Timeline  *timeline.Recorder // optional: raw events for the timeline view
+	// SpanStages keeps spans' NVTX stage times (SpanNvtxTimes) for the
+	// per-span flame graph; off, they are ignored.
+	SpanStages bool
+	Log        *slog.Logger
 
 	nextID uint64 // only used by the accept loop
 	conns  atomic.Int64
@@ -100,6 +105,9 @@ func (s *Server) handle(ctx context.Context, id uint64, conn *net.UnixConn) {
 	warnedUnknown := false
 	defer func() {
 		s.Collector.Close(id)
+		if s.Timeline != nil {
+			s.Timeline.Close(id)
+		}
 		if proc != nil {
 			log.Info("process disconnected", "pid", proc.PID)
 		}
@@ -133,6 +141,9 @@ func (s *Server) handle(ctx context.Context, id uint64, conn *net.UnixConn) {
 				return
 			}
 			proc = s.Collector.Hello(id, m)
+			if s.Timeline != nil {
+				s.Timeline.Hello(id, proc)
+			}
 			log.Info("process connected", "pid", m.PID, "service.name", proc.Resource[0].Value)
 		case *wire.Kernels:
 			if proc == nil {
@@ -140,6 +151,9 @@ func (s *Server) handle(ctx context.Context, id uint64, conn *net.UnixConn) {
 				return
 			}
 			s.Collector.Add(id, m)
+			if s.Timeline != nil {
+				s.Timeline.AddKernels(id, m)
+			}
 		case *wire.NvtxTimes:
 			if proc == nil {
 				log.Warn("NVTX times before hello; closing connection")
@@ -157,7 +171,17 @@ func (s *Server) handle(ctx context.Context, id uint64, conn *net.UnixConn) {
 				log.Warn("span NVTX times before hello; closing connection")
 				return
 			}
-			s.Collector.AddSpanNvtx(id, m)
+			if s.SpanStages {
+				s.Collector.AddSpanNvtx(id, m)
+			}
+		case *wire.Timeline:
+			if proc == nil {
+				log.Warn("timeline before hello; closing connection")
+				return
+			}
+			if s.Timeline != nil {
+				s.Timeline.AddTimeline(id, m)
+			}
 		}
 	}
 }

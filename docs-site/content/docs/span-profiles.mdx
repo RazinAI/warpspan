@@ -28,7 +28,7 @@ infer batch       ← the request
 
 `infer batch` shows the kernels of `tensorrt infer` too, although it launched none itself. The service view (`gpu_time`) is not affected: there every kernel counts once. A span has one parent, the first reported; a link that would make a cycle is ignored. The Python and C++ bridges report parents; with the Go, Java and Rust bridges a span only has the kernels launched while it was itself current.
 
-With NVTX routed to Warpspan, a span's profile also has its **stages**: the NVTX ranges pushed and popped while it was current, directly inside it, with their whole duration. They sit under their own root, `cpu (NVTX ranges)`, next to `cuda:0`:
+With NVTX routed to Warpspan and the agent started with `--span-cpu-stages` (off by default: the [timeline](/docs/timeline) shows stages over time, which reads better), a span's profile also has its **stages**: the NVTX ranges pushed and popped while it was current, directly inside it, with their whole duration. They sit under their own root, `cpu (NVTX ranges)`, next to `cuda:0`:
 
 ```
 infer batch

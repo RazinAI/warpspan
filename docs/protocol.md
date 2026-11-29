@@ -19,8 +19,8 @@ Source of truth: `capture/protocol.h` (C++) and `agent/wire` (Go). Change both t
 | offset | type | field |
 |---|---|---|
 | 0 | u32 | magic `0x4E505357` (`"WSPN"`) |
-| 4 | u16 | version (`2`; the agent also accepts `1`, from older libraries) |
-| 6 | u16 | type: `1` = Hello, `2` = Kernels, `3` = NvtxTimes, `4` = SpanParents, `5` = SpanNvtxTimes |
+| 4 | u16 | version (`3`; the agent also accepts `1` and `2`, from older libraries) |
+| 6 | u16 | type: `1` = Hello, `2` = Kernels, `3` = NvtxTimes, `4` = SpanParents, `5` = SpanNvtxTimes, `6` = Timeline |
 | 8 | u32 | payload length (bytes after the header) |
 | 12 | u32 | pid of the sending process (in its own pid namespace) |
 
@@ -51,7 +51,7 @@ u32 path_count
 u32 record_count
 string_count × str16
 path_count × (u16 depth, depth × u32 string_index)   NVTX ranges open at launch, outermost first (depth 1..32)
-record_count × 52-byte record:
+record_count × 72-byte record (52 bytes in version 2, 48 in version 1):
 ```
 
 | offset | type | field |
@@ -63,6 +63,10 @@ record_count × 52-byte record:
 | 40 | u32 | name index into the string table |
 | 44 | u32 | CUDA device id |
 | 48 | u32 | path index, `0xFFFFFFFF` if launched outside any NVTX range |
+| 52 | u32 | CUDA context id (version 3) |
+| 56 | u32 | CUDA stream id |
+| 60 | u32 | launching thread id |
+| 64 | u64 | `CLOCK_MONOTONIC` at launch, ns (0 with `WARPSPAN_TIMELINE=0`) |
 
 Version 1 (libraries before NVTX labels) has no `path_count`, no paths, and
 48-byte records without the path index. The agent reads both.
@@ -113,6 +117,30 @@ NvtxTimes, but each record is 44 bytes:
 ```
 u8 trace_id[16] | u8 span_id[8] | u32 path_index | u64 ranges | u64 total_ns
 ```
+
+## Timeline (type 6, version 3)
+
+Every NVTX range and span change, for the timeline view, sent by the library's
+timeline thread every 25 ms. Version 3 Kernels records also add
+`u32 context_id | u32 stream_id | u32 launch_tid | u64 launch_ns` (72 bytes):
+the CUDA context and stream, and the launching thread and its
+`CLOCK_MONOTONIC` time at launch.
+
+```
+u64 mono_ns        CLOCK_MONOTONIC and
+u64 gpu_clock_ns   CUPTI's clock, read back to back: kernel time t is at
+                   t - gpu_clock_ns + mono_ns on the events' clock
+u64 dropped_total  events lost (a thread's ring full, agent busy)
+u32 string_count | u32 path_count | u32 event_count
+strings and paths as in Kernels
+event_count × 52 bytes: u32 tid | u32 kind | u32 path_index | u64 start_ns | u64 end_ns
+                        | u8 trace_id[16] | u8 span_id[8]
+```
+
+Kind 1 is an NVTX range from `start_ns` to `end_ns` (`CLOCK_MONOTONIC`) on
+thread `tid`, with the span current when it was pushed. Kind 2 is a span
+change on thread `tid` at `start_ns` to `trace_id`/`span_id` (zero: no span);
+its `path_index` is `0xFFFFFFFF`.
 
 ## Trust model
 

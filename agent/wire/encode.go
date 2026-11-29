@@ -33,7 +33,7 @@ func EncodeHello(h *Hello) []byte {
 	return append(header(TypeHello, h.PID, len(p)), p...)
 }
 
-// EncodeKernels encodes a version 2 Kernels message (strings and label paths
+// EncodeKernels encodes a version 3 Kernels message (strings and label paths
 // are interned per message).
 func EncodeKernels(k *Kernels) []byte {
 	strIndex := map[string]uint32{}
@@ -89,6 +89,10 @@ func EncodeKernels(k *Kernels) []byte {
 		p = le.AppendUint32(p, strIndex[r.Name])
 		p = le.AppendUint32(p, r.Device)
 		p = le.AppendUint32(p, recPath[i])
+		p = le.AppendUint32(p, r.Context)
+		p = le.AppendUint32(p, r.Stream)
+		p = le.AppendUint32(p, r.LaunchTID)
+		p = le.AppendUint64(p, r.LaunchNs)
 	}
 	return append(header(TypeKernels, k.PID, len(p)), p...)
 }
@@ -183,4 +187,53 @@ func EncodeSpanNvtxTimes(t *SpanNvtxTimes) []byte {
 		p = le.AppendUint64(p, r.SelfNs)
 	}
 	return append(header(TypeSpanNvtxTimes, t.PID, len(p)), p...)
+}
+
+// EncodeTimeline encodes a Timeline message, one path per range event.
+func EncodeTimeline(t *Timeline) []byte {
+	strIndex := map[string]uint32{}
+	var strs []string
+	var paths [][]uint32
+	pathOf := make([]uint32, len(t.Events))
+	for i, e := range t.Events {
+		pathOf[i] = NoPath
+		if len(e.Labels) == 0 {
+			continue
+		}
+		var path []uint32
+		for _, l := range e.Labels {
+			if _, ok := strIndex[l]; !ok {
+				strIndex[l] = uint32(len(strs))
+				strs = append(strs, l)
+			}
+			path = append(path, strIndex[l])
+		}
+		pathOf[i] = uint32(len(paths))
+		paths = append(paths, path)
+	}
+	p := le.AppendUint64(nil, t.MonoNs)
+	p = le.AppendUint64(p, t.GPUClockNs)
+	p = le.AppendUint64(p, t.DroppedTotal)
+	p = le.AppendUint32(p, uint32(len(strs)))
+	p = le.AppendUint32(p, uint32(len(paths)))
+	p = le.AppendUint32(p, uint32(len(t.Events)))
+	for _, s := range strs {
+		p = appendStr16(p, s)
+	}
+	for _, path := range paths {
+		p = le.AppendUint16(p, uint16(len(path)))
+		for _, i := range path {
+			p = le.AppendUint32(p, i)
+		}
+	}
+	for i, e := range t.Events {
+		p = le.AppendUint32(p, e.TID)
+		p = le.AppendUint32(p, e.Kind)
+		p = le.AppendUint32(p, pathOf[i])
+		p = le.AppendUint64(p, e.StartNs)
+		p = le.AppendUint64(p, e.EndNs)
+		p = append(p, e.TraceID[:]...)
+		p = append(p, e.SpanID[:]...)
+	}
+	return append(header(TypeTimeline, t.PID, len(p)), p...)
 }

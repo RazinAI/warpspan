@@ -12,6 +12,7 @@ Set in the environment of the app process. The library reads them once, when CUD
 | `CUDA_INJECTION64_PATH` | none | Path to `libwarpspan.so`. Setting it is what turns Warpspan on. |
 | `NVTX_INJECTION64_PATH` | none | The same path again records [NVTX ranges](/docs/nvtx) as labels above each kernel. Read by NVTX on the first NVTX call. |
 | `WARPSPAN_NVTX_MAX_LABELS` | `16384` | Most distinct NVTX label paths per process. Past it, new labels are recorded as `(more NVTX labels)`. |
+| `WARPSPAN_TIMELINE` | on | `0` turns off the [timeline](/docs/timeline) events (every NVTX range and span change, each kernel's launch time). |
 | `WARPSPAN_NVTX_MAX_CHILDREN` | `64` | Different labels under one NVTX range before a new one that differs from 8 siblings only in its last number has it replaced by `#` (`decode s3 f120` → `decode s3 f#`); past 4 times this, every number. |
 | `WARPSPAN_SOCKET` | `/var/run/warpspan/warpspan.sock` | The agent's socket. Empty means don't send. Paths over 107 bytes are rejected. |
 | `WARPSPAN_DEBUG_FILE` | none | Also write one text line per kernel here. `-` means stderr. |
@@ -36,6 +37,16 @@ Without `OTEL_SERVICE_NAME` or a `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, t
 | `--node-name` | `NODE_NAME` | | Added as `k8s.node.name` to every profile. |
 | `--span-profiles` | | `grouped` | Per-span GPU profiles: `grouped` (about one row per span instead of one per kernel), `full` (every kernel of every span) or `off`. See [Span profiles and cost](/docs/span-profiles). |
 | `--exemplars` | | `1` | In `grouped` mode, how many of the slowest spans per process per interval keep every kernel. |
+| `--span-cpu-stages` | | `false` | Also put each span's NVTX stages (thread time, under `cpu (NVTX ranges)`) in its `span_gpu_time` profile. The timeline shows them over time instead. |
+| `--timeline-dir` | `WARPSPAN_TIMELINE_DIR` | `/var/lib/warpspan/timeline` | Where [timeline](/docs/timeline) windows are kept. Empty turns the timeline off. |
+| `--timeline-listen` | | `127.0.0.1:9099` | Address of the timeline view and API that the Warpspan dashboard embeds. |
+| `--timeline-ui` | `WARPSPAN_TIMELINE_UI` | `/usr/share/warpspan/perfetto-ui` | Directory with the Perfetto UI (unzipped `perfetto-ui.zip` v59.1). The agent image has it. |
+| `--timeline-every` | | `1m` | How often a periodic window is kept. `0`: none. |
+| `--timeline-window` | | `1s` | Length of a periodic window. |
+| `--timeline-buffer` | | `10s` | History kept in memory per process to cut windows from. |
+| `--timeline-slowest` | | `true` | Also keep a window around the slowest request of each process, at most one every 10 s. |
+| `--timeline-max-bytes` | | `1073741824` | Disk space for windows; the oldest are deleted past it. |
+| `--timeline-max-age` | | `24h` | Windows older than this are deleted. |
 | `--max-samples` | | `100000` | Most distinct samples (kernel × span × NVTX labels) per process per interval. A busy TensorRT app with spans and NVTX labels makes tens of thousands per second; lower `--interval` or raise this if spans show empty profiles. |
 | `--version` | | | Print the version and exit. |
 

@@ -8,9 +8,11 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/RazinAI/warpspan/agent/group"
 	"github.com/RazinAI/warpspan/agent/otlp"
 	"github.com/RazinAI/warpspan/agent/server"
+	"github.com/RazinAI/warpspan/agent/timeline"
 )
 
 const version = "0.1.0"
@@ -78,6 +81,21 @@ func main() {
 			"full (every span keeps every kernel; cost grows with traffic), off")
 	exemplars := flag.Int("exemplars", group.DefaultOptions().Exemplars,
 		"grouped mode: slowest spans per process per interval that keep every kernel")
+	tdef := timeline.DefaultOptions()
+	tlDir := flag.String("timeline-dir", envOr("/var/lib/warpspan/timeline", "WARPSPAN_TIMELINE_DIR"),
+		`where timeline windows (Perfetto traces) are kept; "" turns the timeline off (env WARPSPAN_TIMELINE_DIR)`)
+	tlListen := flag.String("timeline-listen", "127.0.0.1:9099", "address of the timeline view and API Grafana embeds")
+	tlUI := flag.String("timeline-ui", envOr("/usr/share/warpspan/perfetto-ui", "WARPSPAN_TIMELINE_UI"),
+		"directory with the Perfetto UI (unzipped perfetto-ui.zip) the timeline view runs in (env WARPSPAN_TIMELINE_UI)")
+	tlEvery := flag.Duration("timeline-every", tdef.Every, "how often a periodic timeline window is kept; 0: none")
+	tlWindow := flag.Duration("timeline-window", tdef.Window, "length of a periodic timeline window")
+	tlBuffer := flag.Duration("timeline-buffer", tdef.Buffer, "history kept per process to cut windows from")
+	tlTriggers := flag.Bool("timeline-slowest", tdef.Triggers, "also keep a window around the slowest request (at most one per process every 10 s)")
+	tlMaxBytes := flag.Int64("timeline-max-bytes", 1<<30, "disk space for timeline windows; the oldest are deleted past it")
+	tlMaxAge := flag.Duration("timeline-max-age", 24*time.Hour, "timeline windows older than this are deleted")
+	spanStages := flag.Bool("span-cpu-stages", false,
+		"also put each span's NVTX stages (thread time, root frame \"cpu (NVTX ranges)\") in its span_gpu_time profile; "+
+			"the timeline shows them over time instead")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -121,7 +139,47 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv := &server.Server{Collector: coll, Log: log}
+	srv := &server.Server{Collector: coll, Log: log, SpanStages: *spanStages}
+	var rec *timeline.Recorder
+	if *tlDir != "" {
+		topts := tdef
+		topts.Every, topts.Window, topts.Buffer, topts.Triggers = *tlEvery, max(*tlWindow, 10*time.Millisecond), *tlBuffer, *tlTriggers
+		store := &timeline.Store{Dir: *tlDir, MaxBytes: *tlMaxBytes, MaxAge: *tlMaxAge}
+		if err := os.MkdirAll(*tlDir, 0o755); err != nil {
+			log.Warn("timeline off: cannot create --timeline-dir", "dir", *tlDir, "err", err)
+		} else {
+			rec = timeline.New(topts, store)
+			srv.Timeline = rec
+			ui := *tlUI
+			if _, err := os.Stat(filepath.Join(ui, "index.html")); err != nil {
+				log.Warn("no Perfetto UI in --timeline-ui; windows are kept but the view can't show them", "dir", ui)
+				ui = ""
+			}
+			hs := &http.Server{Addr: *tlListen, Handler: timeline.Handler(store, ui), ReadHeaderTimeout: 10 * time.Second}
+			go func() {
+				if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+					log.Error("timeline view failed", "addr", *tlListen, "err", err)
+				}
+			}()
+			defer hs.Close()
+			go func() {
+				t := time.NewTicker(time.Second)
+				defer t.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-t.C:
+						for _, err := range rec.Tick() {
+							log.Warn("timeline window not written", "err", err)
+						}
+					}
+				}
+			}()
+			log.Info("timeline on", "dir", *tlDir, "view", "http://"+*tlListen+"/view", "every", topts.Every,
+				"window", topts.Window, "slowest", topts.Triggers)
+		}
+	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(ctx, l) }()
 
@@ -149,6 +207,9 @@ func main() {
 			log.Info("shutting down")
 			<-serveErr // wait for connections to drain
 			flushWithin(shutdownFlushTimeout, true)
+			if rec != nil {
+				rec.Tick() // windows of processes that just closed
+			}
 			return
 		}
 	}

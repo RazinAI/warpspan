@@ -12,7 +12,7 @@
 namespace warpspan::wire {
 
 constexpr uint32_t kMagic = 0x4E505357;  // bytes "WSPN"
-constexpr uint16_t kVersion = 2;         // the agent also accepts version 1 (no NVTX labels)
+constexpr uint16_t kVersion = 3;  // the agent also accepts 1 (no NVTX labels) and 2 (no timeline fields)
 
 enum MessageType : uint16_t {
   kHello = 1,    // process metadata, sent once per connection
@@ -20,6 +20,7 @@ enum MessageType : uint16_t {
   kNvtxTimes = 3,  // time spent inside NVTX ranges since the last message
   kSpanParents = 4,  // span -> parent span, from the bridges
   kSpanNvtxTimes = 5,  // NVTX range times per span
+  kTimeline = 6,       // every NVTX range and span switch, for the timeline (version 3)
 };
 
 // Every message (one SOCK_SEQPACKET datagram):
@@ -36,10 +37,13 @@ constexpr size_t kMaxMessage = 60 * 1024;
 //   record_count x record:
 //     u64 start_ns | u64 end_ns | u8 trace_id[16] | u8 span_id[8] | u32 name_index | u32 device_id
 //     | u32 path_index (kNoPath: launched outside any NVTX range)
+//     version 3 adds: | u32 context_id | u32 stream_id | u32 launch_tid | u64 launch_ns
+//     launch_ns is CLOCK_MONOTONIC at launch on thread launch_tid (Timeline
+//     messages carry the offset to the kernel times' clock).
 // A record is linked to a span iff span_id is non-zero. Strings and paths are
 // interned per message.
 constexpr size_t kKernelsFixedSize = 20;
-constexpr size_t kKernelRecordSize = 52;
+constexpr size_t kKernelRecordSize = 72;
 constexpr uint32_t kNoPath = 0xFFFFFFFFu;
 
 // NvtxTimes payload (version 2):
@@ -65,6 +69,22 @@ constexpr size_t kSpanParentSize = 32;
 // total_ns is the stages' whole duration (nested ranges included), minus the
 // stages of other spans nested inside them.
 constexpr size_t kSpanNvtxRecordSize = 44;
+
+// Timeline payload (version 3):
+//   u64 mono_ns | u64 gpu_clock_ns   clock sample taken back to back: kernel
+//                                    times - gpu_clock_ns + mono_ns = monotonic
+//   u64 dropped_total                timeline events lost (ring full, agent busy)
+//   u32 string_count | u32 path_count | u32 event_count
+//   strings and paths as in Kernels
+//   event_count x event: u32 tid | u32 kind | u32 path_index | u64 start_ns | u64 end_ns
+//                        | u8 trace_id[16] | u8 span_id[8]
+// kind 1: an NVTX range [start_ns, end_ns] (CLOCK_MONOTONIC) on thread tid,
+//         with the span current when it was pushed (zero if none).
+// kind 2: the span current on thread tid changed at start_ns to trace_id /
+//         span_id (zero: no span); path_index is kNoPath.
+constexpr size_t kTimelineFixedSize = 36;
+constexpr size_t kTimelineEventSize = 52;
+constexpr uint32_t kEventRange = 1, kEventSpan = 2;
 
 constexpr size_t kMaxStringLen = 2048;  // longer kernel names are truncated
 constexpr size_t kMaxLabelLen = 256;    // longer NVTX messages are truncated

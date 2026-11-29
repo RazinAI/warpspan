@@ -1,0 +1,76 @@
+---
+title: Timeline
+description: Every NVTX range and GPU kernel of a process over time, like Nsight Systems, in a Grafana dashboard, kept continuously in short windows.
+---
+
+The timeline shows what an app does over time: one row per NVTX label, with a bar wherever that label was running, and the GPU kernels at their real start and end. It's the view Nsight Systems gives you for a short capture, kept all the time in production and opened from Grafana.
+
+```
+Requests          ███████████   ████████ (slowest)    ███████████
+NVTX ranges
+ ▸ decode s3 f#     ▆▆   ▆▆   ▆▆   ▆▆   ▆▆   ▆▆
+ ▸ preprocess s3 f#   ▆    ▆    ▆    ▆    ▆
+ ▾ infer batch n=8  ███████████   ████████████   ██████████
+   ▸ copy in        ▏             ▏              ▏
+   ▾ enqueue         █████████     ██████████     ████████
+     ▸ /model/model.0/conv …  (each TensorRT layer, and under it "GPU": its kernels)
+ ▸ encode s3 f#         ▆▆        ▆▆        ▆▆
+GPU
+ ▸ cuda:0  stream 33 ▌▌▌▌▌▌ ▌▌▌▌▌   ▌▌▌▌▌▌▌▌      ← gaps: the GPU idle for this process
+Threads
+ ▸ thread 3402      ranges as pushed on that thread (Nsight's per-thread view)
+```
+
+## Open it
+
+In Grafana, open **Dashboards → Warpspan → Warpspan** and pick a service. The **Timeline** panel at the top shows the windows in the dashboard's time range (see below): click one in the bar above the timeline. The slowest-request window opens first.
+
+- Click ▸ on a row to see what ran inside it, down to the kernels (the **GPU** row under a label).
+- Drag across the time axis to zoom in; `W`/`S` zoom, `A`/`D` move.
+- Click a bar to see its details: kernel name, stream, launching thread, span. Each kernel is linked to the NVTX range it was launched in (a Perfetto flow).
+- Below the timeline: time per stage (`nvtx_time`) and GPU time per layer and kernel (`gpu_time`) over the whole time range, and the slowest requests, linked to their traces.
+
+The viewer is [Perfetto](https://perfetto.dev), the open-source trace viewer Nsight-style tools use, served by the agent and embedded in the dashboard.
+
+## Windows
+
+Keeping every event is too much: a TensorRT pipeline with 8 video streams makes about 47,000 a second. The agent keeps the last 10 seconds of each process in memory and saves windows of it:
+
+- **every minute**, one second of normal operation (`--timeline-every`, `--timeline-window`);
+- **around the slowest request** of each process in every 5 seconds (`--timeline-slowest`). A request is a trace: from when a thread first enters one of its spans to when the last thread leaves it. The window covers the whole request; one that started before the agent's 10-second buffer is marked **(cut)**.
+
+A window is written a few seconds after its end, once the kernels in it have arrived. Windows are gzipped Perfetto traces in `--timeline-dir`, about 1.5 MB for a one-second window of the pipeline above and 0.1–0.2 MB for a slow-request window. The oldest are deleted past `--timeline-max-bytes` (1 GiB) or `--timeline-max-age` (24 h).
+
+## Turn it on
+
+It's on when the agent can write `--timeline-dir`; the library records the events unless `WARPSPAN_TIMELINE=0`. Label rows need `NVTX_INJECTION64_PATH`; without it you get GPU rows and requests only. The agent serves the view on `--timeline-listen` (`127.0.0.1:9099`), and the dashboard's Timeline panel loads it from your browser at `http://localhost:9099` (edit the panel if yours is elsewhere).
+
+- **Compose stack:** the agent image has the viewer. With the agent on the host, download the Perfetto UI once and pass its directory:
+  ```sh
+  curl -LO https://github.com/google/perfetto/releases/download/v59.1/perfetto-ui.zip
+  unzip -d perfetto-ui perfetto-ui.zip
+  ./bin/warpspan --timeline-dir ./timeline --timeline-ui ./perfetto-ui …
+  ```
+  Grafana in the compose stack has the dashboard and allows the embedded panel (`GF_PANELS_DISABLE_SANITIZE_HTML=true`).
+- **Kubernetes:** the Helm chart turns it on (`timeline.enabled`), with windows in an `emptyDir` on each node. Until there is a shared store, open a node's agent with `kubectl port-forward pod/<agent-pod> 9099:9099`; the dashboard then finds it at `http://localhost:9099`. For your own Grafana, import `deploy/grafana-dashboards/warpspan.json` and set `disable_sanitize_html = true` under `[panels]`.
+
+The Timeline panel is an HTML text panel with an iframe, and Grafana strips iframes unless HTML sanitizing is off. With sanitizing off, anyone who can edit a dashboard can put script into it that runs for everyone who opens it, admins included. That's fine for a local stack; on a shared Grafana, only do it if you trust every dashboard editor, or open `http://<agent>:9099/view?service=<name>` in a tab of its own instead.
+
+To turn it off: `WARPSPAN_TIMELINE=0` in the app (no timeline events or launch times are recorded or sent, and the agent keeps nothing for that process), or `--timeline-dir=` on the agent.
+
+## Cost
+
+- **In the app:** each NVTX push and pop and each span change writes 48 bytes into a per-thread ring, with no lock; a separate thread sends the rings every 25 ms. Each kernel launch also stores its time and thread. On the pipeline above, run times with and without it were within the run-to-run noise (5–6 s for a short run).
+- **In the agent:** about 0.13 CPU core and up to ~300 MB of memory per busy GPU process (the 10-second buffer, at most 400,000 events per process and 1.2 million per node, and building windows). On the pipeline above the app ran as fast as without the timeline.
+- **Socket:** about 1–2 MB/s per busy process.
+
+## What it doesn't show
+
+- Work on the video decoder and encoder (NVDEC, NVENC): CUPTI doesn't trace them. Their NVTX ranges still show how long the CPU spent in them.
+- Memory copies, synchronisation and CUDA API calls: not recorded yet.
+- Other processes on the same GPU: gaps in the GPU rows are idle time of this process only.
+- Kernel times are the GPU's, converted to the CPU's clock, so a kernel can appear a few microseconds early.
+- Windows are per process: a window doesn't show the other GPU processes on the node at that time.
+- A range is recorded when it ends, so one still open when a window is written (longer than a few seconds, or wrapping a whole thread) is missing, though the ranges inside it show.
+- Times are shown in the agent's time zone (set `TZ` on the agent container, which is UTC by default).
+- The agent's view has no login: it listens on localhost by default; in Kubernetes it listens on the pod's port 9099, so any pod that can reach the agent can read windows.

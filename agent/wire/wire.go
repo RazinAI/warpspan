@@ -13,19 +13,22 @@ import (
 
 const (
 	Magic uint32 = 0x4E505357 // "WSPN"
-	// Version is what the capture library sends. Version 1 (no NVTX labels) is
-	// still accepted, from libraries older than the agent.
-	Version              uint16 = 2
+	// Version is what the capture library sends. Versions 1 (no NVTX labels)
+	// and 2 (no timeline fields) are still accepted, from older libraries.
+	Version              uint16 = 3
 	HeaderSize                  = 16
 	KernelsFixedSizeV1          = 16
 	KernelRecordSizeV1          = 48
 	KernelsFixedSize            = 20
-	KernelRecordSize            = 52
+	KernelRecordSizeV2          = 52
+	KernelRecordSize            = 72
 	NvtxTimesFixedSize          = 12
 	NvtxRecordSize              = 20
 	SpanParentsFixedSize        = 4
 	SpanParentSize              = 32
 	SpanNvtxRecordSize          = 44
+	TimelineFixedSize           = 36
+	TimelineEventSize           = 52
 	NoPath               uint32 = 0xFFFFFFFF // record launched outside any NVTX range
 	MaxMessage                  = 60 * 1024
 	MaxNameLen                  = 2048 // the capture library truncates kernel names to this
@@ -44,6 +47,7 @@ const (
 	TypeNvtxTimes     uint16 = 3
 	TypeSpanParents   uint16 = 4
 	TypeSpanNvtxTimes uint16 = 5
+	TypeTimeline      uint16 = 6
 )
 
 // ErrUnknownType is returned for a message type this agent doesn't know, from
@@ -75,6 +79,10 @@ type Kernel struct {
 	// LabelKey is Labels joined with LabelSep, computed once per path. The
 	// collector reads only LabelKey: a producer must set both together.
 	LabelKey string
+	// Version 3: CUDA context and stream, and the launching thread and its
+	// CLOCK_MONOTONIC time at launch (zero from older libraries).
+	Context, Stream, LaunchTID uint32
+	LaunchNs                   uint64
 }
 
 // Linked reports whether the kernel was launched inside a span.
@@ -101,6 +109,35 @@ type NvtxRange struct {
 type NvtxTimes struct {
 	PID    uint32
 	Ranges []NvtxRange
+}
+
+// Timeline event kinds.
+const (
+	EventRange uint32 = 1 // an NVTX range on a thread
+	EventSpan  uint32 = 2 // the span current on a thread changed
+)
+
+// TimelineEvent is one NVTX range, or one span switch, on a thread.
+type TimelineEvent struct {
+	TID      uint32
+	Kind     uint32
+	Labels   []string // the range's path, outermost first (EventRange)
+	LabelKey string
+	StartNs  uint64 // CLOCK_MONOTONIC
+	EndNs    uint64 // EventRange only
+	TraceID  [16]byte
+	SpanID   [8]byte // span current at push (EventRange) or the new span (EventSpan); zero: none
+}
+
+// Timeline is a batch of timeline events. GPUClockNs and MonoNs were read
+// back to back: a kernel time t is at t - GPUClockNs + MonoNs on the events'
+// clock.
+type Timeline struct {
+	PID          uint32
+	MonoNs       uint64
+	GPUClockNs   uint64
+	DroppedTotal uint64
+	Events       []TimelineEvent
 }
 
 // SpanNvtxRange is the time a span's thread spent inside one NVTX path
@@ -136,7 +173,7 @@ var le = binary.LittleEndian
 var ErrShort = errors.New("wire: message too short")
 
 // Decode parses one message. It returns *Hello, *Kernels, *NvtxTimes,
-// *SpanParents or *SpanNvtxTimes.
+// *SpanParents, *SpanNvtxTimes or *Timeline.
 func Decode(msg []byte) (any, error) {
 	if len(msg) > MaxMessage {
 		return nil, fmt.Errorf("wire: message of %d bytes exceeds %d", len(msg), MaxMessage)
@@ -148,7 +185,7 @@ func Decode(msg []byte) (any, error) {
 		return nil, fmt.Errorf("wire: bad magic %#x", m)
 	}
 	version := le.Uint16(msg[4:])
-	if version != 1 && version != Version {
+	if version < 1 || version > Version {
 		return nil, fmt.Errorf("wire: unsupported version %d", version)
 	}
 	typ := le.Uint16(msg[6:])
@@ -172,6 +209,8 @@ func Decode(msg []byte) (any, error) {
 		m, err = decodeSpanParents(&r, pid)
 	case TypeSpanNvtxTimes:
 		m, err = decodeSpanNvtxTimes(&r, pid)
+	case TypeTimeline:
+		m, err = decodeTimeline(&r, pid)
 	default:
 		return nil, fmt.Errorf("%w %d", ErrUnknownType, typ)
 	}
@@ -205,8 +244,11 @@ func decodeKernels(r *reader, pid uint32, version uint16) (*Kernels, error) {
 		return nil, r.err
 	}
 	recordSize := KernelRecordSizeV1
-	if version >= 2 {
+	switch {
+	case version >= 3:
 		recordSize = KernelRecordSize
+	case version == 2:
+		recordSize = KernelRecordSizeV2
 	}
 	// Counts come from the peer: bound them by the bytes actually present
 	// before allocating (each string takes >= 2 bytes, each path >= 2, each
@@ -230,6 +272,10 @@ func decodeKernels(r *reader, pid uint32, version uint16) (*Kernels, error) {
 		pathIdx := NoPath
 		if version >= 2 {
 			pathIdx = r.u32()
+		}
+		if version >= 3 {
+			rec.Context, rec.Stream, rec.LaunchTID = r.u32(), r.u32(), r.u32()
+			rec.LaunchNs = r.u64()
 		}
 		if r.err != nil {
 			break
@@ -274,6 +320,40 @@ func decodeNvtxTimes(r *reader, pid uint32) (*NvtxTimes, error) {
 		}
 		rng.Labels, rng.LabelKey = paths[pathIdx], pathKeys[pathIdx]
 		t.Ranges = append(t.Ranges, rng)
+	}
+	return t, r.err
+}
+
+func decodeTimeline(r *reader, pid uint32) (*Timeline, error) {
+	t := &Timeline{PID: pid, MonoNs: r.u64(), GPUClockNs: r.u64(), DroppedTotal: r.u64()}
+	nstrings, npaths, nevents := int(r.u32()), int(r.u32()), int(r.u32())
+	if r.err != nil {
+		return nil, r.err
+	}
+	if nstrings*2+npaths*2+nevents*TimelineEventSize > len(r.b) {
+		return nil, ErrShort
+	}
+	_, paths, pathKeys, err := decodeTables(r, nstrings, npaths)
+	if err != nil {
+		return nil, err
+	}
+	t.Events = make([]TimelineEvent, 0, nevents)
+	for i := 0; i < nevents && r.err == nil; i++ {
+		e := TimelineEvent{TID: r.u32(), Kind: r.u32()}
+		pathIdx := r.u32()
+		e.StartNs, e.EndNs = r.u64(), r.u64()
+		r.bytes(e.TraceID[:])
+		r.bytes(e.SpanID[:])
+		if r.err != nil {
+			break
+		}
+		if pathIdx != NoPath {
+			if int64(pathIdx) >= int64(len(paths)) {
+				return nil, fmt.Errorf("wire: path index %d out of range (%d paths)", pathIdx, len(paths))
+			}
+			e.Labels, e.LabelKey = paths[pathIdx], pathKeys[pathIdx]
+		}
+		t.Events = append(t.Events, e)
 	}
 	return t, r.err
 }

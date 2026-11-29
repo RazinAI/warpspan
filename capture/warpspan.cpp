@@ -61,7 +61,9 @@
 #include <pthread.h>
 #include <signal.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -314,6 +316,7 @@ struct NvtxFrame {
   uint64_t start_ns;  // clock at push
   uint64_t child_ns;  // time spent in ranges pushed inside this one (popped)
   uint64_t span_id;   // span current at push (its span_id bytes), 0 if none
+  uint64_t trace[2];  // and its trace_id
   // Stage time of other (child) spans' stages nested inside this one: left
   // out of this span's stage, or the parent span counts it twice once the
   // child's rows are added to it.
@@ -328,6 +331,73 @@ uint64_t monotonic_ns() {
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return static_cast<uint64_t>(ts.tv_sec) * 1000000000u + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+// ---------------------------------------------------------------------------
+// Timeline events: every NVTX range and span switch, with times, for the
+// timeline view (ADR 0004). Each thread appends to its own ring (single
+// producer, no lock); the timeline thread drains all rings every 25 ms. A full
+// ring drops new events and counts them.
+
+uint32_t thread_tid() {
+  thread_local uint32_t tid = 0;
+  if (tid == 0) tid = static_cast<uint32_t>(syscall(SYS_gettid));
+  return tid;
+}
+
+struct TimelineEvent {
+  uint32_t kind, path;
+  uint64_t start, end;
+  uint64_t trace[2], span;
+};
+
+constexpr uint32_t kRingSize = 2048;  // power of two; ~100 KB per thread
+struct ThreadRing {
+  std::atomic<uint64_t> head{0};  // written by the owner thread
+  std::atomic<uint64_t> tail{0};  // written by the timeline thread
+  std::atomic<uint64_t> dropped{0};
+  std::atomic<bool> dead{false};  // the owner thread exited
+  uint32_t tid = 0;
+  TimelineEvent ev[kRingSize];
+};
+
+std::atomic<bool> g_timeline_on{false};  // set once CUPTI runs, unless WARPSPAN_TIMELINE=0
+std::mutex g_rings_mu;                    // guards g_rings (taken once per thread, and by the drainer)
+std::vector<ThreadRing *> *g_rings = nullptr;
+pthread_key_t g_ring_key;
+thread_local ThreadRing *t_ring = nullptr;
+
+ThreadRing *new_ring() {
+  auto *r = new (std::nothrow) ThreadRing;  // events left uninitialised: no 100 KB memset
+  if (!r) return nullptr;
+  r->tid = thread_tid();
+  {
+    std::lock_guard<std::mutex> lock(g_rings_mu);
+    if (g_rings) g_rings->push_back(r);
+  }
+  t_ring = r;
+  pthread_setspecific(g_ring_key, r);  // its destructor marks the ring dead at thread exit
+  return r;
+}
+
+inline void timeline_push(uint32_t kind, uint32_t path, uint64_t start, uint64_t end, const uint64_t *span_w) {
+  if (!g_timeline_on.load(std::memory_order_relaxed)) return;
+  ThreadRing *r = t_ring;
+  if (!r && !(r = new_ring())) return;
+  const uint64_t h = r->head.load(std::memory_order_relaxed);
+  if (h - r->tail.load(std::memory_order_acquire) >= kRingSize) {
+    r->dropped.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  TimelineEvent &e = r->ev[h & (kRingSize - 1)];
+  e.kind = kind;
+  e.path = path;
+  e.start = start;
+  e.end = end;
+  e.trace[0] = span_w ? span_w[0] : 0;
+  e.trace[1] = span_w ? span_w[1] : 0;
+  e.span = span_w ? span_w[2] : 0;
+  r->head.store(h + 1, std::memory_order_release);
 }
 
 // A span's stages (its outermost NVTX ranges) are also counted per (span,
@@ -470,7 +540,8 @@ int nvtx_push(const void *domain, const char *text, size_t len) {
   const uint32_t parent = s.depth ? s.f[s.depth - 1].path : kRootPath;
   if (len == 0) text = "(unnamed range)", len = std::strlen(text);
   const uint32_t id = intern_label(parent, text, len);
-  s.f[s.depth++] = NvtxFrame{domain, id, monotonic_ns(), 0, t_span.valid() ? t_span.w[2] : 0, 0};
+  const bool sv = t_span.valid();
+  s.f[s.depth++] = NvtxFrame{domain, id, monotonic_ns(), 0, sv ? t_span.w[2] : 0, {sv ? t_span.w[0] : 0, sv ? t_span.w[1] : 0}, 0};
   t_path = id;
   return s.depth - 1;
 }
@@ -497,6 +568,10 @@ int nvtx_pop(const void *domain) {
   const uint64_t inside = s.f[i].child_ns + over;
   const uint64_t self = dur > inside ? dur - inside : 0;
   record_range(s.f[i].path, self);
+  {
+    const uint64_t w[3] = {s.f[i].trace[0], s.f[i].trace[1], s.f[i].span_id};
+    timeline_push(wire::kEventRange, s.f[i].path, s.f[i].start_ns, now, w);
+  }
   // Per span, only the span's stages: ranges pushed and popped while it was
   // current, directly inside it (not inside another of its ranges), with
   // their whole duration. Nested detail is in the per-path totals above.
@@ -577,10 +652,18 @@ nvtxStringHandle_t NVTX_API on_nvtx_register_string_w(nvtxDomainHandle_t, const 
 // is a seqlock: the writer clears corr, writes the span, then publishes corr;
 // the reader accepts the span only if corr is the same before and after.
 
-struct LaunchSlot {
+struct alignas(64) LaunchSlot {  // one cache line per slot
   std::atomic<uint32_t> corr;
-  std::atomic<uint32_t> path;  // fills what was padding: the slot stays 32 bytes
+  std::atomic<uint32_t> path;
   std::atomic<uint64_t> w[3];
+  std::atomic<uint64_t> launch_ns;  // CLOCK_MONOTONIC at launch, for the timeline
+  std::atomic<uint32_t> tid;        // launching thread
+};
+
+struct LaunchInfo {
+  SpanCtx span;
+  uint32_t path, tid;
+  uint64_t launch_ns;
 };
 
 LaunchSlot *g_launches = nullptr;
@@ -591,18 +674,25 @@ inline void record_launch(uint32_t corr) {
   if (slot.corr.load(std::memory_order_relaxed) == corr) return;
   const SpanCtx s = t_span;
   const uint32_t path = t_path;
+  const bool tl = g_timeline_on.load(std::memory_order_relaxed);
+  const uint64_t now = tl ? monotonic_ns() : 0;  // vDSO clock read, ~20 ns
+  const uint32_t tid = tl ? thread_tid() : 0;
   slot.corr.store(0, std::memory_order_relaxed);
   std::atomic_thread_fence(std::memory_order_release);
   for (int i = 0; i < 3; i++) slot.w[i].store(s.w[i], std::memory_order_relaxed);
   slot.path.store(path, std::memory_order_relaxed);
+  slot.launch_ns.store(now, std::memory_order_relaxed);
+  slot.tid.store(tid, std::memory_order_relaxed);
   slot.corr.store(corr, std::memory_order_release);
 }
 
-bool lookup_launch(uint32_t corr, SpanCtx *span, uint32_t *path) {
+bool lookup_launch(uint32_t corr, LaunchInfo *li) {
   LaunchSlot &slot = g_launches[corr & (kLaunchSlots - 1)];
   if (slot.corr.load(std::memory_order_acquire) != corr) return false;
-  for (int i = 0; i < 3; i++) span->w[i] = slot.w[i].load(std::memory_order_relaxed);
-  *path = slot.path.load(std::memory_order_relaxed);
+  for (int i = 0; i < 3; i++) li->span.w[i] = slot.w[i].load(std::memory_order_relaxed);
+  li->path = slot.path.load(std::memory_order_relaxed);
+  li->launch_ns = slot.launch_ns.load(std::memory_order_relaxed);
+  li->tid = slot.tid.load(std::memory_order_relaxed);
   std::atomic_thread_fence(std::memory_order_acquire);
   return slot.corr.load(std::memory_order_relaxed) == corr;
 }
@@ -684,7 +774,10 @@ struct State {
   // Guarded by out_mu.
   std::mutex out_mu;
   int fd = -1;
-  bool send_gave_up = false;  // a send wait timed out and no send has succeeded since
+  // After a send wait times out, no send waits again until this time: a
+  // slow-but-alive agent costs one kSendWaitMs per second at most, not one
+  // per message (out_mu is held during the wait, and CUPTI needs it).
+  uint64_t no_wait_until_ms = 0;
   uint64_t last_connect_attempt_ms = 0;
   bool logged_connect_failure = false;
   Bytes strings, paths, records;
@@ -722,26 +815,22 @@ void close_socket_locked() {
 // timeout, sends stop waiting until a send succeeds again, so a stalled agent
 // costs kSendWaitMs once per stall, not once per message or buffer.
 constexpr int kSendWaitMs = 50;
+constexpr uint64_t kNoWaitAfterTimeoutMs = 1000;
 
 bool send_locked(const Bytes &msg, bool wait = false) {
   if (g->fd < 0) return false;
   const uint64_t deadline = monotonic_ms() + kSendWaitMs;
   for (;;) {
     // SOCK_SEQPACKET sends the whole message or fails.
-    if (send(g->fd, msg.buf.data(), msg.buf.size(), MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) {
-      g->send_gave_up = false;
-      return true;
-    }
+    if (send(g->fd, msg.buf.data(), msg.buf.size(), MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) return true;
     if (errno == EINTR) continue;
     if (errno == EAGAIN || errno == EWOULDBLOCK) {
       const uint64_t now = monotonic_ms();
-      if (wait && !g->send_gave_up && now < deadline) {
+      if (wait && now >= g->no_wait_until_ms && now < deadline) {
         pollfd p{g->fd, POLLOUT, 0};
         const int r = poll(&p, 1, static_cast<int>(deadline - now));
         if (r > 0 || (r < 0 && errno == EINTR)) continue;  // retry until the deadline
-        g->send_gave_up = true;
-      } else if (wait) {
-        g->send_gave_up = true;
+        g->no_wait_until_ms = monotonic_ms() + kNoWaitAfterTimeoutMs;
       }
       return false;  // agent busy: drop
     }
@@ -859,7 +948,7 @@ size_t record_need_locked(const char *name, size_t name_len, uint32_t path, cons
 }
 
 void add_kernel_locked(const char *name, uint64_t start, uint64_t end, uint32_t device, const SpanCtx &span,
-                       uint32_t path) {
+                       uint32_t path, uint32_t context, uint32_t stream, uint32_t launch_tid, uint64_t launch_ns) {
   if (!name) name = "<unknown kernel>";
   const size_t name_len = strnlen(name, wire::kMaxStringLen);
   // Most kernels repeat a path already in this message: then the label store
@@ -895,6 +984,10 @@ void add_kernel_locked(const char *name, uint64_t start, uint64_t end, uint32_t 
   r.u32(name_index);
   r.u32(device);
   r.u32(path_index);
+  r.u32(context);
+  r.u32(stream);
+  r.u32(launch_tid);
+  r.u64(launch_ns);
   g->record_count++;
 }
 
@@ -1131,6 +1224,152 @@ void send_span_ranges() {
   flush();
 }
 
+// --- timeline -------------------------------------------------------------------
+
+std::atomic<uint64_t> g_timeline_dropped{0};  // events lost: ring full or agent busy
+
+std::mutex g_drain_mu;  // one drainer at a time (timeline thread or exit); never taken by app threads
+uint64_t g_last_clock_ms = 0;  // guarded by g_drain_mu
+
+// A clock sample: CUPTI's clock read between two monotonic reads, the best
+// (narrowest) of three, so a preempted read doesn't skew it.
+void clock_sample(uint64_t *mono, uint64_t *gpu) {
+  uint64_t best = UINT64_MAX;
+  for (int i = 0; i < 3; i++) {
+    uint64_t c = 0;
+    const uint64_t m1 = monotonic_ns();
+    cuptiGetTimestamp(&c);
+    const uint64_t m2 = monotonic_ns();
+    if (m2 - m1 < best) best = m2 - m1, *mono = m1 + (m2 - m1) / 2, *gpu = c;
+  }
+}
+
+// Drains every thread's ring into Timeline messages and sends them; sends at
+// least one message a second (an empty one carries the clock sample the
+// agent needs to place kernels). Runs on the timeline thread, and once at
+// exit (final).
+void drain_timeline(bool final = false) {
+  if (!g || !g_rings) return;
+  std::lock_guard<std::mutex> drain_lock(g_drain_mu);
+  if (g->disabled.load() && !final) return;  // exiting: on_exit drains last, then CUDA tears down
+  Labels *L = labels();
+  std::vector<ThreadRing *> rings;
+  {
+    std::lock_guard<std::mutex> lock(g_rings_mu);
+    rings = *g_rings;
+  }
+  const bool connected = agent_connected();
+  NvtxTimesMsg m;  // string and path tables
+  std::unordered_map<uint32_t, uint32_t> path_index;
+  uint32_t events = 0;
+  auto flush = [&](bool force) {
+    if (events == 0 && !force) return;
+    uint64_t mono = 0, gpu = 0;
+    clock_sample(&mono, &gpu);
+    g_last_clock_ms = mono / 1000000;
+    Bytes msg;
+    const size_t payload = wire::kTimelineFixedSize + m.strings.buf.size() + m.paths.buf.size() + m.records.buf.size();
+    msg.buf.reserve(wire::kHeaderSize + payload);
+    put_header(msg, wire::kTimeline, payload);
+    msg.u64(mono);
+    msg.u64(gpu);
+    msg.u64(g_timeline_dropped.load(std::memory_order_relaxed));
+    msg.u32(m.string_count);
+    msg.u32(m.path_count);
+    msg.u32(events);
+    msg.raw(m.strings.buf.data(), m.strings.buf.size());
+    msg.raw(m.paths.buf.data(), m.paths.buf.size());
+    msg.raw(m.records.buf.data(), m.records.buf.size());
+    bool sent;
+    {
+      std::lock_guard<std::mutex> lock(g->out_mu);
+      sent = send_locked(msg, /*wait=*/false);  // droppable, and counted: never wait
+    }
+    if (!sent) g_timeline_dropped.fetch_add(events, std::memory_order_relaxed);
+    m = NvtxTimesMsg{};
+    path_index.clear();
+    events = 0;
+  };
+  LabelChain chain;
+  std::vector<ThreadRing *> done;
+  for (ThreadRing *r : rings) {
+    const bool dead = r->dead.load(std::memory_order_acquire);
+    const uint64_t h = r->head.load(std::memory_order_acquire);
+    uint64_t t = r->tail.load(std::memory_order_relaxed);
+    if (uint64_t d = r->dropped.exchange(0, std::memory_order_relaxed)) g_timeline_dropped.fetch_add(d);
+    for (; t < h; t++) {
+      const TimelineEvent e = r->ev[t & (kRingSize - 1)];
+      if (!connected) {
+        g_timeline_dropped.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      uint32_t pidx = wire::kNoPath;
+      size_t need = wire::kTimelineEventSize;
+      auto it = path_index.end();
+      if (e.kind == wire::kEventRange && e.path != kRootPath && L) {
+        it = path_index.find(e.path);
+        if (it == path_index.end()) {
+          label_chain(e.path, &chain);
+          need += 2 + 4 * static_cast<size_t>(chain.depth);
+          for (int i = 0; i < chain.depth; i++)
+            if (!m.string_index.count(chain.text[i])) need += 2 + chain.len[i];
+        }
+      }
+      if (wire::kHeaderSize + wire::kTimelineFixedSize + m.strings.buf.size() + m.paths.buf.size() +
+              m.records.buf.size() + need >
+          wire::kMaxMessage) {
+        flush(false);
+        if (e.kind == wire::kEventRange && e.path != kRootPath && L) {
+          it = path_index.end();
+          label_chain(e.path, &chain);
+        }
+      }
+      if (e.kind == wire::kEventRange && e.path != kRootPath && L) {
+        if (it != path_index.end()) {
+          pidx = it->second;
+        } else if (chain.depth > 0) {
+          uint32_t idx[wire::kMaxNvtxDepth];
+          for (int i = 0; i < chain.depth; i++) idx[i] = m.add_string(chain.text[i], chain.len[i]);
+          m.paths.u16(static_cast<uint16_t>(chain.depth));
+          for (int i = 0; i < chain.depth; i++) m.paths.u32(idx[i]);
+          pidx = m.path_count++;
+          path_index.emplace(e.path, pidx);
+        }
+      }
+      Bytes &b = m.records;
+      b.u32(r->tid);
+      b.u32(e.kind);
+      b.u32(pidx);
+      b.u64(e.start);
+      b.u64(e.end);
+      b.raw(e.trace, 16);
+      b.raw(&e.span, 8);
+      events++;
+    }
+    r->tail.store(h, std::memory_order_release);
+    if (dead && r->head.load(std::memory_order_acquire) == h) done.push_back(r);
+  }
+  flush(connected && events == 0 && monotonic_ns() / 1000000 - g_last_clock_ms >= 1000);
+  if (!done.empty()) {  // threads that exited: their rings are empty now
+    std::lock_guard<std::mutex> lock(g_rings_mu);
+    for (ThreadRing *r : done) {
+      g_rings->erase(std::remove(g_rings->begin(), g_rings->end(), r), g_rings->end());
+      delete r;
+    }
+  }
+}
+
+constexpr int kTimelineIntervalMs = 25;
+
+void *timeline_thread_main(void *) {
+  while (!g->disabled.load(std::memory_order_relaxed)) {
+    drain_timeline();
+    timespec ts{0, kTimelineIntervalMs * 1000000L};
+    nanosleep(&ts, nullptr);
+  }
+  return nullptr;
+}
+
 void debug_kernel(const char *name, uint64_t start, uint64_t end, uint32_t corr, uint32_t device,
                   const SpanCtx &span, bool linked, uint32_t path) {
   char ids[80] = "trace_id=- span_id=-";  // linked: 9 + 32 + 9 + 16 + NUL = 67 bytes
@@ -1193,17 +1432,19 @@ void CUPTIAPI on_buffer_completed(CUcontext ctx, uint32_t stream_id, uint8_t *bu
       // (checked against the CUDA 13.4 headers), so the oldest layout still
       // shipped works with CUDA 11, 12 and 13.
       const auto *k = reinterpret_cast<const CUpti_ActivityKernel4 *>(rec);
-      SpanCtx span{};
-      uint32_t path = kRootPath;
-      const bool found = lookup_launch(k->correlationId, &span, &path);
-      if (!found) path = kRootPath;
+      LaunchInfo li{};
+      const bool found = lookup_launch(k->correlationId, &li);
+      if (!found) li = LaunchInfo{};
+      SpanCtx span = li.span;
+      const uint32_t path = found ? li.path : kRootPath;
       const bool linked = found && span.valid();
       if (!linked) span = SpanCtx{};
       g->kernels.fetch_add(1, std::memory_order_relaxed);
       if (linked) g->kernels_linked.fetch_add(1, std::memory_order_relaxed);
       if (g->debug) debug_kernel(k->name, k->start, k->end, k->correlationId, k->deviceId, span, linked, path);
       if (connected) {
-        add_kernel_locked(k->name, k->start, k->end, k->deviceId, span, path);
+        add_kernel_locked(k->name, k->start, k->end, k->deviceId, span, path, k->contextId, k->streamId, li.tid,
+                          li.launch_ns);
       } else {
         g->unsent.fetch_add(1, std::memory_order_relaxed);
       }
@@ -1283,19 +1524,21 @@ void *flush_thread_main(void *) {
   return nullptr;
 }
 
-bool start_flush_thread() {
+bool start_thread(void *(*fn)(void *), const char *name) {
   // Block all signals in our thread so the app's signal handling is unaffected.
   sigset_t all, old;
   sigfillset(&all);
   pthread_sigmask(SIG_SETMASK, &all, &old);
   pthread_t thread;
-  int rc = pthread_create(&thread, nullptr, flush_thread_main, nullptr);
+  int rc = pthread_create(&thread, nullptr, fn, nullptr);
   pthread_sigmask(SIG_SETMASK, &old, nullptr);
   if (rc != 0) return false;
-  pthread_setname_np(thread, "warpspan");
+  pthread_setname_np(thread, name);
   pthread_detach(thread);
   return true;
 }
+
+bool start_flush_thread() { return start_thread(flush_thread_main, "warpspan"); }
 
 // Runs on the exiting app thread: one last flush so short-lived processes are seen.
 void on_exit() {
@@ -1315,6 +1558,7 @@ void on_exit() {
   send_span_parents();
   send_nvtx_times();
   send_span_ranges();
+  drain_timeline(/*final=*/true);
   log("exiting: %llu kernels, %llu linked to spans, %llu dropped, %llu not sent (no agent)",
       static_cast<unsigned long long>(g->kernels.load()), static_cast<unsigned long long>(g->kernels_linked.load()),
       static_cast<unsigned long long>(g->dropped.load()), static_cast<unsigned long long>(g->unsent.load()));
@@ -1334,6 +1578,7 @@ void on_fork_child() {
   // after fork; stop, and don't share the parent's socket.
   if (!g) return;
   g->disabled.store(true);
+  g_timeline_on.store(false);
   if (g->fd >= 0) close(g->fd);
   g->fd = -1;
 }
@@ -1352,7 +1597,10 @@ WARPSPAN_EXPORT void warpspan_set_span(const uint8_t *trace_id, const uint8_t *s
     std::memcpy(&s.w[2], span_id, 8);
   }
   if (!s.valid()) s = SpanCtx{};
-  if (s.w[2] != t_span.w[2] || s.w[0] != t_span.w[0] || s.w[1] != t_span.w[1]) flush_thread_span_ranges();
+  if (s.w[2] != t_span.w[2] || s.w[0] != t_span.w[0] || s.w[1] != t_span.w[1]) {
+    flush_thread_span_ranges();
+    timeline_push(wire::kEventSpan, kRootPath, monotonic_ns(), 0, s.w);
+  }
   t_span = s;
 }
 
@@ -1463,7 +1711,10 @@ int on_python_context_switch(int event, void *) {
     g_py.dec_ref(value);
   }
   if (!s.valid()) s = SpanCtx{};
-  if (s.w[2] != t_span.w[2] || s.w[0] != t_span.w[0] || s.w[1] != t_span.w[1]) flush_thread_span_ranges();
+  if (s.w[2] != t_span.w[2] || s.w[0] != t_span.w[0] || s.w[1] != t_span.w[1]) {
+    flush_thread_span_ranges();
+    timeline_push(wire::kEventSpan, kRootPath, monotonic_ns(), 0, s.w);
+  }
   t_span = s;
   g_py.set_raised_exception(exception);  // also drops any error raised above
   return 0;
@@ -1490,8 +1741,10 @@ WARPSPAN_EXPORT int InitializeInjection(void) {
     return 1;
   }
 
-  // calloc: the table's pages are only touched as correlation ids reach them.
-  g_launches = static_cast<LaunchSlot *>(std::calloc(kLaunchSlots, sizeof(LaunchSlot)));
+  // mmap: page-aligned (slots are cache-line aligned) and zero, and pages are
+  // only touched as correlation ids reach them.
+  void *slots = mmap(nullptr, kLaunchSlots * sizeof(LaunchSlot), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  g_launches = slots == MAP_FAILED ? nullptr : static_cast<LaunchSlot *>(slots);
   g = new (std::nothrow) State();
   if (!g || !g_launches) {
     log("out of memory; profiling disabled");
@@ -1522,6 +1775,19 @@ WARPSPAN_EXPORT int InitializeInjection(void) {
   std::atexit(on_exit);
   edges_store();  // created here, not first inside a bridge call racing a fork()
   span_range_store();
+  // Timeline events (ADR 0004): on unless WARPSPAN_TIMELINE=0.
+  if (const char *v = std::getenv("WARPSPAN_TIMELINE"); !v || env_true("WARPSPAN_TIMELINE")) {
+    g_rings = new (std::nothrow) std::vector<ThreadRing *>();
+    if (g_rings && pthread_key_create(&g_ring_key, [](void *p) {
+          static_cast<ThreadRing *>(p)->dead.store(true, std::memory_order_release);
+          t_ring = nullptr;
+        }) == 0 &&
+        start_thread(timeline_thread_main, "warpspan-tl")) {
+      g_timeline_on.store(true);
+    } else {
+      log("could not start the timeline thread; timeline events off");
+    }
+  }
   if (!start_flush_thread()) log("could not start background thread; kernels are sent only when buffers fill");
 
   g_ready.store(true, std::memory_order_release);

@@ -10,6 +10,12 @@ those of TensorRT, PyTorch and other libraries) as frames above each kernel, so
 programs labelled for Nsight Systems get a per-stage, per-layer GPU flame graph
 without OpenTelemetry.
 
+The main view is a timeline, like Nsight Systems but always on: every NVTX
+range and GPU kernel of a process over time, one row per label, kept in short
+windows (every minute and around the slowest request) and shown in a Grafana
+dashboard through an embedded [Perfetto](https://perfetto.dev) viewer. See
+`docs-site/content/docs/timeline.mdx` and `docs/decisions/0004-timeline-first.md`.
+
 **Docs:** https://warpspan.docs.razin.ai · **Write-up:** [GPU Time per Request](https://razin.ai/blog/gpu-time-per-request)
 
 ```mermaid
@@ -51,6 +57,9 @@ Pyroscope 2.4.4, Tempo 2.10, Grafana 13.3):
 - In Grafana, opening the trace in Tempo, clicking a span and then "Profiles
   for this span" shows a flame graph of exactly the kernels that span ran.
 - The bridge also loads under `opentelemetry-instrument`.
+- Timeline: on a TensorRT pipeline (8 video streams), windows of every NVTX
+  range and kernel open in the Warpspan dashboard, with rows per label down to
+  TensorRT layers and their kernels, GPU rows per stream, and requests.
 - The inject image's CUDA 12.6 build (with its bundled libcupti) ran the same
   PyTorch example on the GPU, copied out to the host. It hasn't run inside a
   GPU container (no NVIDIA container toolkit on the test machine).
@@ -192,6 +201,7 @@ Capture library (environment of the app process, read once at CUDA initialisatio
 | `CUDA_INJECTION64_PATH` | (none) | path to `libwarpspan.so`; enables warpspan |
 | `NVTX_INJECTION64_PATH` | (none) | the same path; records NVTX ranges as labels above each kernel ([docs](https://warpspan.docs.razin.ai/docs/nvtx)) |
 | `WARPSPAN_NVTX_MAX_LABELS` | `16384` | most distinct NVTX label paths per process; past it new labels show as `(more NVTX labels)` |
+| `WARPSPAN_TIMELINE` | on | `0` turns off the timeline events (every NVTX range and span change, kernel launch times) |
 | `WARPSPAN_NVTX_MAX_CHILDREN` | `64` | labels under one NVTX range before a new one that differs from 8 siblings only in its last number gets it replaced by `#` (`decode s3 f120` → `decode s3 f#`); past 4 times this, every number |
 | `WARPSPAN_SOCKET` | `/var/run/warpspan/warpspan.sock` | agent socket; empty = don't send |
 | `WARPSPAN_DEBUG_FILE` | (none) | write kernel records as text (`-` = stderr) |

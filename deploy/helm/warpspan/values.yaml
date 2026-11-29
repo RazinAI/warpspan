@@ -29,6 +29,22 @@ interval: 10s
 # Host directory for the agent's socket. GPU pods mount the same path.
 socketDir: /var/run/warpspan
 
+# Timeline (ADR 0004): every NVTX range and kernel over time, kept in short
+# windows (one every minute, and around the slowest request) and viewed in
+# Grafana's Warpspan dashboard. Windows are kept on the node in an emptyDir;
+# until a shared store exists, reach a node's agent with
+#   kubectl -n <ns> port-forward pod/<agent-pod> 9099:9099
+timeline:
+  enabled: true
+  every: 1m
+  window: 1s
+  buffer: 10s
+  slowest: true
+  maxBytes: 1073741824 # 1 GiB on the node
+  maxAge: 24h
+  storageSizeLimit: 2Gi
+  port: 9099
+
 # Schedule only on GPU nodes. The label is set by NVIDIA's GPU operator and
 # device plugin; change it to match your cluster.
 nodeSelector:
@@ -48,7 +64,9 @@ resources:
     cpu: 50m
     memory: 64Mi
   limits:
-    memory: 256Mi
+    # The timeline keeps ~10 s of raw events per GPU process (up to ~300 MB for
+    # a busy one); without the timeline 256Mi is plenty.
+    memory: 1Gi
 
 podAnnotations: {}
 podLabels: {}

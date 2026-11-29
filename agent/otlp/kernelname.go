@@ -130,3 +130,7 @@ func isLambda(a demangle.AST) bool {
 	}
 	return false
 }
+
+// KernelFrame is the short, readable form of a (mangled) kernel name used as
+// its flame graph frame.
+func KernelFrame(name string) string { return kernelFrame(name) }

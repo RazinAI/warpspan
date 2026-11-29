@@ -51,6 +51,18 @@ spec:
             - --socket={{ .Values.socketDir }}/warpspan.sock
             - --otlp-endpoint={{ .Values.otlp.endpoint }}
             - --interval={{ .Values.interval }}
+            {{- if .Values.timeline.enabled }}
+            - --timeline-dir=/var/lib/warpspan/timeline
+            - --timeline-listen=0.0.0.0:{{ .Values.timeline.port }}
+            - --timeline-every={{ .Values.timeline.every }}
+            - --timeline-window={{ .Values.timeline.window }}
+            - --timeline-buffer={{ .Values.timeline.buffer }}
+            - --timeline-slowest={{ .Values.timeline.slowest }}
+            - --timeline-max-bytes={{ int64 .Values.timeline.maxBytes }}
+            - --timeline-max-age={{ .Values.timeline.maxAge }}
+            {{- else }}
+            - --timeline-dir=
+            {{- end }}
           env:
             - name: NODE_NAME
               valueFrom:
@@ -70,10 +82,24 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+          {{- if .Values.timeline.enabled }}
+          ports:
+            - name: timeline
+              containerPort: {{ .Values.timeline.port }}
+          {{- end }}
           volumeMounts:
             - name: run
               mountPath: {{ .Values.socketDir }}
+            {{- if .Values.timeline.enabled }}
+            - name: timeline
+              mountPath: /var/lib/warpspan/timeline
+            {{- end }}
       volumes:
+        {{- if .Values.timeline.enabled }}
+        - name: timeline
+          emptyDir:
+            sizeLimit: {{ .Values.timeline.storageSizeLimit }}
+        {{- end }}
         - name: run
           hostPath:
             path: {{ .Values.socketDir }}
