@@ -16,3 +16,20 @@ storage:
       path: /var/tempo/traces
     wal:
       path: /var/tempo/wal
+
+# Grafana's Traces Drilldown (Explore > Traces) needs TraceQL metrics, which
+# Tempo computes from recent traces kept by the local-blocks processor.
+metrics_generator:
+  storage:
+    path: /var/tempo/generator/wal
+  traces_storage:
+    path: /var/tempo/generator/traces
+  processor:
+    local_blocks:
+      filter_server_spans: false
+      flush_to_storage: true
+
+overrides:
+  defaults:
+    metrics_generator:
+      processors: [local-blocks]
