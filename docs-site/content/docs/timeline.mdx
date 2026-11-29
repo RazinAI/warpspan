@@ -30,7 +30,7 @@ In Grafana, open **Dashboards → Warpspan → Warpspan** and pick a service. Th
 - Click a bar to see its details: kernel name, stream, launching thread, span. Each kernel is linked to the NVTX range it was launched in (a Perfetto flow).
 - Below the timeline: time per stage (`nvtx_time`) and GPU time per layer and kernel (`gpu_time`) over the whole time range, and the slowest requests, linked to their traces.
 
-The viewer is [Perfetto](https://perfetto.dev), the open-source trace viewer Nsight-style tools use, served by the agent and embedded in the dashboard.
+The viewer is [Perfetto](https://perfetto.dev), the open-source trace viewer Nsight-style tools use, inside a Grafana panel.
 
 ## Windows
 
@@ -41,27 +41,44 @@ Keeping every event is too much: a TensorRT pipeline with 8 video streams makes 
 
 A window is written a few seconds after its end, once the kernels in it have arrived. Windows are gzipped Perfetto traces in `--timeline-dir`, about 1.5 MB for a one-second window of the pipeline above and 0.1–0.2 MB for a slow-request window. The oldest are deleted past `--timeline-max-bytes` (1 GiB) or `--timeline-max-age` (24 h).
 
+## How it fits together
+
+```
+GPU process ──▶ agent (each node) ──upload──▶ gateway ──▶ Grafana: Warpspan data source + Timeline panel
+                 keeps 10 s, cuts windows       keeps windows    (windows through Grafana's proxy,
+                                                serves the viewer   the viewer from the gateway)
+```
+
+- **Agents** cut windows and upload them to the **gateway** (`warpspan gateway`, same image as the agent) with `--timeline-push`.
+- In Grafana, the **Warpspan data source** lists and fetches windows from the gateway through Grafana's data source proxy, so Grafana's login and permissions apply and browsers never talk to agents.
+- The **Warpspan timeline panel** shows them. It frames the viewer (the Perfetto UI, static code with no data) from the gateway's `/embed` page and hands it each window, so the data source's **Viewer URL** must be where your users' browsers reach the gateway.
+
+The two plugins are in `deploy/grafana-plugins` (`razinai-warpspan-datasource`, `razinai-warpspan-panel`). They aren't signed yet, so Grafana loads them only when allowed by name: `allow_loading_unsigned_plugins = razinai-warpspan-datasource,razinai-warpspan-panel` under `[plugins]` (`GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS`). That's the only Grafana setting they need; HTML sanitizing stays on.
+
 ## Turn it on
 
-It's on when the agent can write `--timeline-dir`; the library records the events unless `WARPSPAN_TIMELINE=0`. Label rows need `NVTX_INJECTION64_PATH`; without it you get GPU rows and requests only. The agent serves the view on `--timeline-listen` (`127.0.0.1:9099`), and the dashboard's Timeline panel loads it from your browser at `http://localhost:9099` (edit the panel if yours is elsewhere).
+The library records the events unless `WARPSPAN_TIMELINE=0`. Label rows need `NVTX_INJECTION64_PATH`; without it you get GPU rows and requests only.
 
-- **Compose stack:** the agent image has the viewer. With the agent on the host, download the Perfetto UI once and pass its directory:
+- **Compose stack:** it has the gateway (on `127.0.0.1:9099`), both plugins, the data source and the dashboard. The data source's Viewer URL is `http://localhost:9099`, so open Grafana in a browser on the same machine. Run the agent on the host with:
   ```sh
-  curl -LO https://github.com/google/perfetto/releases/download/v59.1/perfetto-ui.zip
-  unzip -d perfetto-ui perfetto-ui.zip
-  ./bin/warpspan --timeline-dir ./timeline --timeline-ui ./perfetto-ui …
+  ./bin/warpspan --timeline-dir ./timeline --timeline-push http://127.0.0.1:9099 …
   ```
-  Grafana in the compose stack has the dashboard and allows the embedded panel (`GF_PANELS_DISABLE_SANITIZE_HTML=true`).
-- **Kubernetes:** the Helm chart turns it on (`timeline.enabled`), with windows in an `emptyDir` on each node. Until there is a shared store, open a node's agent with `kubectl port-forward pod/<agent-pod> 9099:9099`; the dashboard then finds it at `http://localhost:9099`. For your own Grafana, import `deploy/grafana-dashboards/warpspan.json` and set `disable_sanitize_html = true` under `[panels]`.
+- **Kubernetes:** the Helm chart runs the gateway (`gateway.enabled`) and points every agent at it. Its windows are in an `emptyDir` and lost when the gateway restarts, unless you turn on `gateway.persistence` (a 20 GiB claim; needs a StorageClass). In your Grafana:
+  1. Copy the two plugin folders into Grafana's plugins directory and allow them as above.
+  2. Add a **Warpspan** data source with URL `http://<release>-warpspan-gateway.<namespace>:9099`, and as **Viewer URL** an address your browsers reach the gateway at: an ingress for `/embed` and `/perfetto` (`gateway.ingress`), or `http://localhost:9099` with `kubectl port-forward svc/<release>-warpspan-gateway 9099:9099`.
+  3. Import `deploy/grafana-dashboards/warpspan.json`.
 
-The Timeline panel is an HTML text panel with an iframe, and Grafana strips iframes unless HTML sanitizing is off. With sanitizing off, anyone who can edit a dashboard can put script into it that runs for everyone who opens it, admins included. That's fine for a local stack; on a shared Grafana, only do it if you trust every dashboard editor, or open `http://<agent>:9099/view?service=<name>` in a tab of its own instead.
+  Set `gateway.uploadToken` and `gateway.readToken`, two different values: agents then need the first to upload, and listing or fetching windows needs the second, which you add to the data source as a custom header `Authorization: Bearer <readToken>`. Set `gateway.frameOrigins` to your Grafana's origin, so only it can embed the viewer. The viewer itself holds no data.
+
+  The Viewer URL must use `https` if Grafana does (browsers block an `http` frame in an `https` page), and be reachable from your users' browsers; the panel says so when the viewer doesn't answer.
+- **One machine, no gateway:** the agent can serve its own view: `--timeline-listen 127.0.0.1:9099 --timeline-ui ./perfetto-ui` (unzipped `perfetto-ui.zip` v59.1), then open `http://127.0.0.1:9099/view`.
 
 To turn it off: `WARPSPAN_TIMELINE=0` in the app (no timeline events or launch times are recorded or sent, and the agent keeps nothing for that process), or `--timeline-dir=` on the agent.
 
 ## Cost
 
 - **In the app:** each NVTX push and pop and each span change writes 48 bytes into a per-thread ring, with no lock; a separate thread sends the rings every 25 ms. Each kernel launch also stores its time and thread. On the pipeline above, run times with and without it were within the run-to-run noise (5–6 s for a short run).
-- **In the agent:** about 0.13 CPU core and up to ~300 MB of memory per busy GPU process (the 10-second buffer, at most 400,000 events per process and 1.2 million per node, and building windows). On the pipeline above the app ran as fast as without the timeline.
+- **In the agent:** about 0.13 CPU core and up to ~300 MB of memory per busy GPU process (the 10-second buffer, at most 600,000 events per process and 1.2 million per node, and building windows). On the pipeline above the app ran as fast as without the timeline.
 - **Socket:** about 1–2 MB/s per busy process.
 
 ## What it doesn't show
@@ -73,4 +90,6 @@ To turn it off: `WARPSPAN_TIMELINE=0` in the app (no timeline events or launch t
 - Windows are per process: a window doesn't show the other GPU processes on the node at that time.
 - A range is recorded when it ends, so one still open when a window is written (longer than a few seconds, or wrapping a whole thread) is missing, though the ranges inside it show.
 - Times are shown in the agent's time zone (set `TZ` on the agent container, which is UTC by default).
-- The agent's view has no login: it listens on localhost by default; in Kubernetes it listens on the pod's port 9099, so any pod that can reach the agent can read windows.
+- Without tokens, anything that can reach the gateway can list, read and upload windows, including a web page in the same browser through DNS rebinding when the gateway is on localhost. Set `gateway.uploadToken` and `gateway.readToken` in a shared cluster.
+- If the gateway is down, agents keep the windows on their disk and upload them when it is back (the newest 1,000 per agent).
+- Windows live on the gateway's volume; one gateway replica. Object storage (S3, GCS) is not supported yet.

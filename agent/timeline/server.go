@@ -1,11 +1,14 @@
 package timeline
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"html/template"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -15,9 +18,27 @@ import (
 //	/api/windows?service=&from=&to=   windows as JSON (from/to in Unix ms)
 //	/files/<name>.pftrace.gz   a window's trace (gzipped Perfetto protobuf)
 //	/perfetto/                 the Perfetto UI (static files from uiDir)
-func Handler(store *Store, uiDir string) http.Handler {
+//	POST /api/windows          (gateway only) an agent uploads a window: body = the gzipped trace,
+//	                           header X-Warpspan-Window = its WindowInfo as JSON
+func Handler(store *Store, uiDir string, opts HandlerOptions) http.Handler {
 	mux := http.NewServeMux()
+	uploads := make(chan struct{}, 4) // at most 4 uploads buffered at once (64 MiB each)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	mux.HandleFunc("/api/windows", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			uploads <- struct{}{}
+			defer func() { <-uploads }()
+			upload(store, opts, w, r)
+			return
+		case http.MethodGet, http.MethodHead:
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !readAllowed(opts, w, r) {
+			return
+		}
 		service, from, to := query(r)
 		list, err := store.List(service, from, to)
 		if err != nil {
@@ -25,12 +46,22 @@ func Handler(store *Store, uiDir string) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		limit := 500 // newest first; a long time range over many processes has thousands
+		if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 {
+			limit = min(v, 5000)
+		}
+		if len(list) > limit {
+			list = list[:limit]
+		}
 		if list == nil {
 			list = []WindowInfo{}
 		}
 		json.NewEncoder(w).Encode(list)
 	})
 	mux.HandleFunc("/files/", func(w http.ResponseWriter, r *http.Request) {
+		if !readAllowed(opts, w, r) {
+			return
+		}
 		path := store.Path(r.URL.Path[len("/files/"):])
 		if path == "" {
 			http.NotFound(w, r)
@@ -48,14 +79,129 @@ func Handler(store *Store, uiDir string) http.Handler {
 	})
 	if uiDir != "" {
 		mux.Handle("/perfetto/", http.StripPrefix("/perfetto/", http.FileServer(http.Dir(uiDir))))
+		// The page Grafana's Warpspan panel frames: the viewer, with no data.
+		// The panel fetches windows through Grafana and posts them here.
+		mux.HandleFunc("/embed", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			if len(opts.FrameOrigins) > 0 { // only these Grafanas may frame the viewer and post to it
+				w.Header().Set("Content-Security-Policy", "frame-ancestors "+strings.Join(opts.FrameOrigins, " "))
+			}
+			origins, _ := json.Marshal(opts.FrameOrigins)
+			w.Write([]byte(strings.Replace(embedPage, "__ORIGINS__", string(origins), 1)))
+		})
 	}
 	mux.HandleFunc("/view", func(w http.ResponseWriter, r *http.Request) {
 		service, from, to := query(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if opts.Uploads { // a gateway: the view is the Grafana panel
+			http.Error(w, "use the Warpspan timeline panel in Grafana", http.StatusNotFound)
+			return
+		}
 		viewPage.Execute(w, map[string]any{"Service": service, "From": from.UnixMilli(), "To": to.UnixMilli(),
 			"HasUI": uiDir != ""})
 	})
 	return mux
+}
+
+// HandlerOptions configure Handler.
+type HandlerOptions struct {
+	Uploads     bool   // accept windows from agents (the gateway)
+	UploadToken string // if set, uploads need "Authorization: Bearer <token>"
+	// ReadToken, if set, is needed to list and fetch windows
+	// ("Authorization: Bearer <token>", which Grafana's Warpspan data source
+	// adds). The viewer (/perfetto, /embed) holds no data and stays open.
+	ReadToken string
+	// FrameOrigins, if set, are the Grafana origins (https://grafana.example)
+	// allowed to frame /embed and post traces to it.
+	FrameOrigins []string
+}
+
+func readAllowed(opts HandlerOptions, w http.ResponseWriter, r *http.Request) bool {
+	if opts.ReadToken == "" ||
+		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+opts.ReadToken)) == 1 {
+		return true
+	}
+	http.Error(w, "bad read token", http.StatusUnauthorized)
+	return false
+}
+
+// embedPage is framed by the Warpspan panel in Grafana. The panel posts
+// {warpspan: {buffer, title, dark}}; the page hands the trace to the Perfetto
+// UI it frames (same origin, so Perfetto trusts it without asking).
+const embedPage = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Warpspan timeline</title>
+<style>html,body{margin:0;height:100%;background:#111217}iframe{border:0;width:100%;height:100%}</style></head>
+<body><iframe id="ui"></iframe><script>
+const ui = document.getElementById('ui');
+const allowed = __ORIGINS__; // empty: any parent
+let ready = null, pending = null, parentReady = false;
+function settings(dark) {
+  try {
+    const st = JSON.parse(localStorage.getItem('perfettoSettings') || '{}');
+    st.theme = dark ? 'dark' : 'light';
+    st.timestampFormat = 'traceTz';
+    localStorage.setItem('perfettoSettings', JSON.stringify(st));
+  } catch (e) {}
+}
+function start(dark) {
+  if (ready) return ready;
+  settings(dark);
+  const startup = [{id: 'dev.perfetto.ExpandTracksByRegex', args: ['.*\\(pid [0-9]+\\)|Requests|NVTX ranges|GPU|cuda:.*']}];
+  ui.src = 'perfetto/#!/?mode=embedded&hideSidebar=true&startupCommands=' + encodeURIComponent(JSON.stringify(startup));
+  ready = new Promise(resolve => {
+    const ping = setInterval(() => ui.contentWindow && ui.contentWindow.postMessage('PING', window.origin), 100);
+    window.addEventListener('message', e => {
+      if (e.source === ui.contentWindow && e.data === 'PONG') { clearInterval(ping); resolve(); }
+    });
+  });
+  return ready;
+}
+window.addEventListener('message', async e => {
+  if (e.source !== window.parent) return;
+  if (allowed.length && !allowed.includes(e.origin)) return;
+  if (e.data === 'PING') { e.source.postMessage('PONG', '*'); return; }
+  const m = e.data && e.data.warpspan;
+  if (!m || !(m.buffer instanceof ArrayBuffer)) return;
+  await start(m.dark !== false);
+  ui.contentWindow.postMessage({perfetto: {buffer: m.buffer, title: String(m.title || ''), keepApiOpen: true}}, window.origin, [m.buffer]);
+});
+</script></body></html>`
+
+// MaxUpload bounds one uploaded window.
+const MaxUpload = 64 << 20
+
+func upload(store *Store, opts HandlerOptions, w http.ResponseWriter, r *http.Request) {
+	if !opts.Uploads {
+		http.Error(w, "uploads are off (not a gateway)", http.StatusMethodNotAllowed)
+		return
+	}
+	if opts.UploadToken != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+opts.UploadToken)) != 1 {
+		http.Error(w, "bad upload token", http.StatusUnauthorized)
+		return
+	}
+	var info WindowInfo
+	if err := json.Unmarshal([]byte(r.Header.Get("X-Warpspan-Window")), &info); err != nil {
+		http.Error(w, "bad X-Warpspan-Window: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := info.validate(time.Now()); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if r.ContentLength > MaxUpload {
+		http.Error(w, "window larger than 64 MiB", http.StatusRequestEntityTooLarge)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, MaxUpload+1))
+	if err != nil || len(body) > MaxUpload || len(body) < 2 || body[0] != 0x1f || body[1] != 0x8b {
+		http.Error(w, "body must be a gzipped trace of at most 64 MiB", http.StatusBadRequest)
+		return
+	}
+	if err := store.Put(info, body); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func query(r *http.Request) (service string, from, to time.Time) {
@@ -116,7 +262,7 @@ function uiReady() {
     const startup = [
       {id: 'dev.perfetto.ExpandTracksByRegex', args: ['.*\\(pid [0-9]+\\)|Requests|NVTX ranges|GPU|cuda:.*']},
     ];
-    ui.src = 'perfetto/index.html#!/?mode=embedded&hideSidebar=true&startupCommands=' +
+    ui.src = 'perfetto/#!/?mode=embedded&hideSidebar=true&startupCommands=' +
              encodeURIComponent(JSON.stringify(startup));
     ui.hidden = false;
     const ping = setInterval(() => ui.contentWindow && ui.contentWindow.postMessage('PING', window.origin), 100);

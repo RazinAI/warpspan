@@ -12,8 +12,9 @@ without OpenTelemetry.
 
 The main view is a timeline, like Nsight Systems but always on: every NVTX
 range and GPU kernel of a process over time, one row per label, kept in short
-windows (every minute and around the slowest request) and shown in a Grafana
-dashboard through an embedded [Perfetto](https://perfetto.dev) viewer. See
+windows (every minute and around the slowest request), collected by a small
+gateway and shown in Grafana by a Warpspan data source and timeline panel
+(an embedded [Perfetto](https://perfetto.dev) viewer; `deploy/grafana-plugins`). See
 `docs-site/content/docs/timeline.mdx` and `docs/decisions/0004-timeline-first.md`.
 
 **Docs:** https://warpspan.docs.razin.ai · **Write-up:** [GPU Time per Request](https://razin.ai/blog/gpu-time-per-request)

@@ -1,0 +1,158 @@
+{{- if and .Values.timeline.enabled .Values.gateway.enabled }}
+{{- $name := printf "%s-gateway" (include "warpspan.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- $secret := .Values.gateway.existingSecret | default $name }}
+{{- if and (not .Values.gateway.existingSecret) (or .Values.gateway.uploadToken .Values.gateway.readToken) }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "warpspan.gatewayLabels" . | nindent 4 }}
+type: Opaque
+stringData:
+  upload-token: {{ .Values.gateway.uploadToken | quote }}
+  read-token: {{ .Values.gateway.readToken | quote }}
+---
+{{- end }}
+{{- if .Values.gateway.persistence.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "warpspan.gatewayLabels" . | nindent 4 }}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.gateway.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.gateway.persistence.size }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "warpspan.gatewayLabels" . | nindent 4 }}
+spec:
+  replicas: 1 # windows live on one volume
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "warpspan.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "warpspan.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: gateway
+      annotations:
+        # Restart when the tokens change, so gateway and agents agree.
+        checksum/tokens: {{ printf "%s/%s/%s" .Values.gateway.existingSecret .Values.gateway.uploadToken .Values.gateway.readToken | sha256sum }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: gateway
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - gateway
+            - --dir=/var/lib/warpspan/gateway
+            - --listen=0.0.0.0:9099
+            - --max-bytes={{ int64 .Values.gateway.maxBytes }}
+            - --max-age={{ .Values.gateway.maxAge }}
+            {{- with .Values.gateway.frameOrigins }}
+            - --frame-origins={{ join "," . }}
+            {{- end }}
+          {{- if or .Values.gateway.existingSecret .Values.gateway.uploadToken .Values.gateway.readToken }}
+          env:
+            - name: WARPSPAN_TIMELINE_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ $secret }}, key: upload-token, optional: true}
+            - name: WARPSPAN_GATEWAY_READ_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ $secret }}, key: read-token, optional: true}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 9099
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/warpspan/gateway
+      volumes:
+        - name: data
+          {{- if .Values.gateway.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ $name }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "warpspan.gatewayLabels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: {{ include "warpspan.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: gateway
+  ports:
+    - name: http
+      port: 9099
+      targetPort: http
+{{- if .Values.gateway.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "warpspan.gatewayLabels" . | nindent 4 }}
+  {{- with .Values.gateway.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.gateway.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.gateway.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.gateway.ingress.host | quote }}
+      http:
+        paths:
+          # Only the viewer (code, no data): browsers load it from here, while
+          # windows come through Grafana's data source proxy.
+          - path: /embed
+            pathType: Exact
+            backend: {service: {name: {{ $name }}, port: {name: http}}}
+          - path: /perfetto
+            pathType: Prefix
+            backend: {service: {name: {{ $name }}, port: {name: http}}}
+{{- end }}
+{{- end }}

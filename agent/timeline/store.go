@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 type WindowInfo struct {
 	File    string    `json:"file"`
 	Service string    `json:"service"`
+	Node    string    `json:"node,omitempty"` // the agent's --node-name
 	PID     uint32    `json:"pid"`
 	Start   time.Time `json:"start"`
 	End     time.Time `json:"end"`
@@ -33,6 +35,23 @@ type WindowInfo struct {
 	written time.Time // file time: what MaxAge counts from (window times come from the app's clocks)
 }
 
+// validate checks a window's info, as uploaded to a gateway: bounded strings,
+// a file name tied to the node, and times near now.
+func (w WindowInfo) validate(now time.Time) error {
+	for _, f := range []string{w.Service, w.Node, w.Reason, w.TraceID, w.SpanID, w.File} {
+		if len(f) > 256 {
+			return fmt.Errorf("timeline: window field longer than 256 bytes")
+		}
+	}
+	if w.Node != "" && !strings.HasPrefix(w.File, unsafeChars.ReplaceAllString(w.Node, "_")+"-") {
+		return fmt.Errorf("timeline: window file %q doesn't belong to node %q", w.File, w.Node)
+	}
+	if w.End.Before(w.Start) || w.Start.Before(now.Add(-30*24*time.Hour)) || w.End.After(now.Add(time.Hour)) {
+		return fmt.Errorf("timeline: window times %v..%v out of range", w.Start, w.End)
+	}
+	return nil
+}
+
 // Store keeps windows as files in a directory, within a size and age limit.
 // The list of windows is read from the directory once and then kept in
 // memory.
@@ -40,9 +59,13 @@ type Store struct {
 	Dir      string
 	MaxBytes int64
 	MaxAge   time.Duration
-	mu       sync.Mutex
-	index    []WindowInfo // newest first; nil until loaded
-	loaded   bool
+	Node     string // set by agents: recorded in each window, and in its file name
+	// OnWrite, if set, is called (outside the lock) with every window this
+	// store writes itself, e.g. to push it to a gateway.
+	OnWrite func(info WindowInfo, gz []byte)
+	mu      sync.Mutex
+	index   []WindowInfo // newest first; nil until loaded
+	loaded  bool
 }
 
 var unsafeChars = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
@@ -53,16 +76,36 @@ func (s *Store) Write(p *collect.Process, w window, trace []byte) error {
 	start := time.Unix(0, int64(w.start)+w.offset)
 	end := time.Unix(0, int64(w.end)+w.offset)
 	name := fmt.Sprintf("%s-%d-%d-%s", unsafeChars.ReplaceAllString(service, "_"), start.UnixMilli(), p.PID, w.reason)
+	if s.Node != "" { // windows from many nodes meet at a gateway: pids aren't unique there
+		name = unsafeChars.ReplaceAllString(s.Node, "_") + "-" + name
+	}
 	// Gzipped: begin/end events compress well, and Perfetto reads gzip.
 	var gz bytes.Buffer
 	zw, _ := gzip.NewWriterLevel(&gz, gzip.BestSpeed)
 	zw.Write(trace)
 	zw.Close()
-	info := WindowInfo{File: name + ".pftrace.gz", Service: service, PID: p.PID, Start: start, End: end, Reason: w.reason,
-		Cut: w.cut, Bytes: int64(gz.Len()), written: time.Now()}
+	info := WindowInfo{File: name + ".pftrace.gz", Service: service, Node: s.Node, PID: p.PID, Start: start, End: end,
+		Reason: w.reason, Cut: w.cut, Bytes: int64(gz.Len())}
 	if w.span != [8]byte{} {
 		info.TraceID, info.SpanID = hex.EncodeToString(w.trace[:]), hex.EncodeToString(w.span[:])
 	}
+	if err := s.Put(info, gz.Bytes()); err != nil {
+		return err
+	}
+	if s.OnWrite != nil {
+		s.OnWrite(info, gz.Bytes())
+	}
+	return nil
+}
+
+// Put stores a window: its gzipped trace and info. Agents call it through
+// Write; a gateway calls it for windows agents upload.
+func (s *Store) Put(info WindowInfo, gz []byte) error {
+	if s.Path(info.File) == "" {
+		return fmt.Errorf("timeline: bad window file name %q", info.File)
+	}
+	info.Bytes, info.written = int64(len(gz)), time.Now()
+	name := strings.TrimSuffix(info.File, ".pftrace.gz")
 	meta, err := json.Marshal(info)
 	if err != nil {
 		return err
@@ -75,13 +118,14 @@ func (s *Store) Write(p *collect.Process, w window, trace []byte) error {
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return err
 	}
-	if err := writeAtomic(filepath.Join(s.Dir, info.File), gz.Bytes()); err != nil {
+	if err := writeAtomic(filepath.Join(s.Dir, info.File), gz); err != nil {
 		return err
 	}
 	if err := writeAtomic(filepath.Join(s.Dir, name+".json"), meta); err != nil {
 		os.Remove(filepath.Join(s.Dir, info.File))
 		return err
 	}
+	s.index = slices.DeleteFunc(s.index, func(w WindowInfo) bool { return w.File == info.File }) // re-upload
 	s.index = append(s.index, info)
 	sort.SliceStable(s.index, func(i, j int) bool { return s.index[i].Start.After(s.index[j].Start) })
 	s.pruneLocked()
@@ -159,28 +203,32 @@ func (s *Store) loadLocked() error {
 	return nil
 }
 
-// pruneLocked deletes the oldest windows past MaxBytes, and any written more
-// than MaxAge ago.
+// pruneLocked deletes the windows written longest ago past MaxBytes, and any
+// written more than MaxAge ago. It goes by when windows were written, not by
+// their (app-supplied) times.
 func (s *Store) pruneLocked() {
+	byWritten := append([]WindowInfo(nil), s.index...)
+	sort.SliceStable(byWritten, func(i, j int) bool { return byWritten[i].written.After(byWritten[j].written) })
 	var total int64
-	keep := s.index[:0]
-	for _, w := range s.index { // newest first
+	drop := map[string]bool{}
+	for _, w := range byWritten {
 		total += w.Bytes
 		if (s.MaxBytes > 0 && total > s.MaxBytes) || (s.MaxAge > 0 && time.Since(w.written) > s.MaxAge) {
 			base := strings.TrimSuffix(w.File, ".pftrace.gz")
 			os.Remove(filepath.Join(s.Dir, w.File))
 			os.Remove(filepath.Join(s.Dir, base+".json"))
-			continue
+			drop[w.File] = true
 		}
-		keep = append(keep, w)
 	}
-	s.index = keep
+	if len(drop) > 0 {
+		s.index = slices.DeleteFunc(s.index, func(w WindowInfo) bool { return drop[w.File] })
+	}
 }
 
 // Path returns the file path of a stored window, or "" if name isn't one.
 func (s *Store) Path(name string) string {
-	if name != filepath.Base(name) || !strings.HasSuffix(name, ".pftrace.gz") ||
-		unsafeChars.MatchString(strings.TrimSuffix(name, ".pftrace.gz")) {
+	stem := strings.TrimSuffix(name, ".pftrace.gz")
+	if name != filepath.Base(name) || stem == name || stem == "" || strings.HasPrefix(stem, ".") || unsafeChars.MatchString(stem) {
 		return ""
 	}
 	return filepath.Join(s.Dir, name)

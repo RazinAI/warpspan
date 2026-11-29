@@ -39,7 +39,9 @@ Without `OTEL_SERVICE_NAME` or a `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, t
 | `--exemplars` | | `1` | In `grouped` mode, how many of the slowest spans per process per interval keep every kernel. |
 | `--span-cpu-stages` | | `false` | Also put each span's NVTX stages (thread time, under `cpu (NVTX ranges)`) in its `span_gpu_time` profile. The timeline shows them over time instead. |
 | `--timeline-dir` | `WARPSPAN_TIMELINE_DIR` | `/var/lib/warpspan/timeline` | Where [timeline](/docs/timeline) windows are kept. Empty turns the timeline off. |
-| `--timeline-listen` | | `127.0.0.1:9099` | Address of the timeline view and API that the Warpspan dashboard embeds. |
+| `--timeline-push` | `WARPSPAN_TIMELINE_GATEWAY` | | Base URL of a timeline gateway to upload windows to, e.g. `http://warpspan-gateway:9099`. The agent then serves no view of its own unless `--timeline-listen` is given. |
+| `--timeline-push-token` | `WARPSPAN_TIMELINE_TOKEN` | | Bearer token for uploads to the gateway. |
+| `--timeline-listen` | | `127.0.0.1:9099` | Address of the agent's own timeline view (`/view`) and API, for a single machine without a gateway. |
 | `--timeline-ui` | `WARPSPAN_TIMELINE_UI` | `/usr/share/warpspan/perfetto-ui` | Directory with the Perfetto UI (unzipped `perfetto-ui.zip` v59.1). The agent image has it. |
 | `--timeline-every` | | `1m` | How often a periodic window is kept. `0`: none. |
 | `--timeline-window` | | `1s` | Length of a periodic window. |
@@ -61,3 +63,18 @@ The endpoint's scheme picks the transport: `http://host:port` is plaintext, `htt
 | Samples per process per interval | `--max-samples` (100,000) with a span or NVTX labels; past that, kernels are counted under their bare name; 10% more and they go under `[other kernels]` |
 | Samples per profile message | 15,000; more are split over several profiles, because Pyroscope rejects a whole profile above 16,000 by default |
 | Connections | 1024 |
+
+## Gateway
+
+`warpspan gateway` (same binary and image) keeps the windows agents upload and serves them to Grafana's Warpspan data source and timeline panel.
+
+| Flag | Environment | Default | What it does |
+| --- | --- | --- | --- |
+| `--dir` | `WARPSPAN_GATEWAY_DIR` | `/var/lib/warpspan/gateway` | Where windows are kept. |
+| `--listen` | | `0.0.0.0:9099` | Address to serve on. |
+| `--ui` | `WARPSPAN_TIMELINE_UI` | `/usr/share/warpspan/perfetto-ui` | Directory with the Perfetto UI. The image has it. |
+| `--max-bytes` | | `10737418240` | Disk space for windows; the oldest are deleted past it. |
+| `--max-age` | | `168h` | Windows written longer ago than this are deleted. |
+| `--upload-token` | `WARPSPAN_TIMELINE_TOKEN` | | If set, agents must send it as a bearer token to upload. |
+| `--frame-origins` | `WARPSPAN_GATEWAY_FRAME_ORIGINS` | | Comma-separated Grafana origins (`https://grafana.example.com`) allowed to embed the timeline viewer and post windows to it. Empty: any. |
+| `--read-token` | `WARPSPAN_GATEWAY_READ_TOKEN` | | If set, listing and fetching windows needs it as a bearer token (add it to the Grafana data source as a custom `Authorization` header). The viewer (`/embed`, `/perfetto`) stays open. Needs a different `--upload-token`: Grafana's proxy forwards POSTs too. |

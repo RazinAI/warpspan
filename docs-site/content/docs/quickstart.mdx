@@ -54,7 +54,7 @@ Grafana listens on `localhost:3000`. Set `GRAFANA_PORT=3001` if that port is tak
 
 ```sh
 ./bin/warpspan --socket /tmp/warpspan/warpspan.sock --otlp-endpoint http://127.0.0.1:4317 --span-profiles=full \
-  --timeline-dir ./timeline --timeline-ui ./perfetto-ui &
+  --timeline-dir ./timeline --timeline-push http://127.0.0.1:9099 &
 ```
 
 `http://` means plaintext. See [Configuration](/docs/reference/configuration) for TLS and headers.
@@ -84,7 +84,7 @@ The `PYTHONPATH` line loads the Python span bridge. Any other CUDA program works
 - On stderr the app prints `warpspan: loaded …`, then `warpspan: connected to agent …`, and at exit `warpspan: exiting: N kernels, M linked to spans, …`. If M is 0 while the app creates spans, the bridge isn't loaded.
 - The agent logs one `interval` line per export, with `kernels=` and `linked_to_spans=`.
 - `profiles-dump` prints samples such as `[812345]  cuda:0 > at::native::… [trace=… span=…]`. The IDs match the ones the example prints.
-- In Grafana, open **Dashboards → Warpspan**: the [timeline](/docs/timeline) of the program, with every NVTX range and kernel over time. It needs the Perfetto UI in `./perfetto-ui` (`curl -LO https://github.com/google/perfetto/releases/download/v59.1/perfetto-ui.zip && unzip -d perfetto-ui perfetto-ui.zip`), and a window is kept every minute and around the slowest request.
+- In Grafana, open **Dashboards → Warpspan**: the [timeline](/docs/timeline) of the program, with every NVTX range and kernel over time. The agent uploads windows to the stack's gateway (`--timeline-push`); a window is kept every minute and around the slowest request.
 - In Grafana's Explore, pick the Pyroscope data source, profile type `gpu` then `gpu_time`, service `torch-spans-example`. A freshly started Pyroscope can take about a minute before data is queryable.
 - In Grafana's trace view, open a trace from Tempo and click a span: **Profiles for this span** shows its kernels. `--span-profiles=full` keeps every kernel of every span, which is fine for a short local run; the default groups similar spans to keep storage bounded ([Span profiles and cost](/docs/span-profiles)).
 

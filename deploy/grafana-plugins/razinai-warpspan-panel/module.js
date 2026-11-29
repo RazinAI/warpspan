@@ -1,0 +1,158 @@
+// Warpspan timeline panel: the windows the Warpspan data source returns for
+// the dashboard's time range, one at a time in an embedded Perfetto viewer.
+// The windows are fetched through the data source's proxy, so Grafana's login
+// and permissions apply; the viewer (Perfetto, code only) is framed from the
+// gateway's /embed page, which takes the trace by postMessage. Both URLs come
+// from the Warpspan data source's own settings, never from query data.
+// Plain AMD module; Grafana provides the imported libraries.
+define(['@grafana/data', '@grafana/runtime', 'react'], function (data, runtime, React) {
+  'use strict';
+  var h = React.createElement;
+  var DS_TYPE = 'razinai-warpspan-datasource';
+  var MAX_BUTTONS = 100;
+
+  function col(frame, name) {
+    var f = frame && frame.fields.find(function (x) { return x.name === name; });
+    return f ? Array.from(f.values) : [];
+  }
+
+  function windowsOf(frame) {
+    var start = col(frame, 'start'), end = col(frame, 'end'), reason = col(frame, 'reason'), cut = col(frame, 'cut'),
+        file = col(frame, 'file'), trace = col(frame, 'trace_id'), node = col(frame, 'node'), service = col(frame, 'service');
+    var out = [];
+    for (var i = 0; i < start.length; i++)
+      out.push({ start: start[i], end: end[i], reason: reason[i], cut: cut[i], file: file[i], trace: trace[i],
+                 node: node[i], service: service[i] });
+    return out;
+  }
+
+  function label(w, many) {
+    var t = new Date(w.start).toLocaleTimeString([], { hour12: false });
+    return (many && w.service ? w.service + ' ' : '') + (w.reason === 'slowest' ? 'slowest request ' : '') + t + ' · ' +
+      (w.end - w.start) + ' ms' + (w.cut ? ' (cut)' : '');
+  }
+
+  // The data source behind this panel's query, if it is a Warpspan one.
+  function useWarpspanSource(props) {
+    var req = props.data.request;
+    var ref = (req && req.targets && req.targets[0] && req.targets[0].datasource) || (req && req.datasource);
+    var key = ref ? (ref.uid || String(ref)) : '';
+    var st = React.useState({}), ds = st[0], setDs = st[1];
+    React.useEffect(function () {
+      var live = true;
+      if (!ref) { setDs({}); return; }
+      runtime.getDataSourceSrv().get(ref).then(function (inst) {
+        if (!live) return;
+        if (!inst || inst.type !== DS_TYPE || !inst.viewer || !inst.base) setDs({ wrong: true });
+        else setDs({ base: inst.base, viewer: inst.viewer });
+      }, function () { if (live) setDs({ wrong: true }); });
+      return function () { live = false; };
+    }, [key]);
+    return ds;
+  }
+
+  function TimelinePanel(props) {
+    var ds = useWarpspanSource(props);
+    var frame = props.data.series[0];
+    var all = windowsOf(frame);
+    var wins = all.slice(0, MAX_BUTTONS); // newest first
+    var many = new Set(wins.map(function (w) { return w.service; })).size > 1;
+    var sel = React.useState(null), picked = sel[0], setPicked = sel[1];
+    var msg = React.useState(''), error = msg[0], setError = msg[1];
+    var iframe = React.useRef(null), ready = React.useRef(null);
+    var dark = runtime.config.theme2 ? runtime.config.theme2.isDark : true;
+    var viewer = ds.viewer, base = ds.base;
+    var origin = null;
+    try { if (viewer) origin = new URL(viewer).origin; } catch (e) {}
+
+    // Keep the shown window while it's still in the list; pick the slowest
+    // request (or the newest window) only when there's nothing to keep.
+    var current = wins.find(function (w) { return w.file === picked; });
+    if (!current && wins.length) current = wins.find(function (w) { return w.reason === 'slowest'; }) || wins[0];
+    var file = current && current.file;
+    React.useEffect(function () { if (file && file !== picked) setPicked(file); }, [file]);
+
+    // A new viewer frame needs a new handshake.
+    React.useEffect(function () { ready.current = null; }, [viewer]);
+
+    function viewerReady() {
+      if (ready.current) return ready.current;
+      var stop = function () {};
+      var p = new Promise(function (resolve, reject) {
+        var tries = 0;
+        var ping = setInterval(function () {
+          if (++tries > 150) { // 15 s
+            done();
+            reject(new Error('the viewer at ' + viewer + ' does not answer (is it reachable from this browser, and https if Grafana is?)'));
+            return;
+          }
+          if (iframe.current && iframe.current.contentWindow) iframe.current.contentWindow.postMessage('PING', origin);
+        }, 100);
+        function onMsg(e) {
+          if (iframe.current && e.source === iframe.current.contentWindow && e.origin === origin && e.data === 'PONG') {
+            done();
+            resolve();
+          }
+        }
+        function done() { clearInterval(ping); window.removeEventListener('message', onMsg); }
+        stop = done;
+        window.addEventListener('message', onMsg);
+      });
+      p.cancel = stop;
+      ready.current = p;
+      p.catch(function () { if (ready.current === p) ready.current = null; });
+      return p;
+    }
+    React.useEffect(function () { return function () { if (ready.current && ready.current.cancel) ready.current.cancel(); }; }, []);
+
+    React.useEffect(function () {
+      if (!base || !origin || !file) return;
+      var cancelled = false;
+      setError('');
+      var obs = runtime.getBackendSrv().fetch({ url: base + '/files/' + encodeURIComponent(file), responseType: 'arraybuffer' });
+      new Promise(function (resolve, reject) {
+        var sub = obs.subscribe({ next: function (r) { resolve(r.data); }, error: reject });
+        if (cancelled) sub.unsubscribe();
+      }).then(function (buf) {
+        return viewerReady().then(function () {
+          if (cancelled) return;
+          iframe.current.contentWindow.postMessage({ warpspan: { buffer: buf, title: file, dark: dark } }, origin, [buf]);
+        });
+      }).catch(function (e) {
+        if (!cancelled) setError('Cannot show ' + file + ': ' + ((e && (e.message || e.statusText)) || e));
+      });
+      return function () { cancelled = true; };
+    }, [base, origin, file]);
+
+    var note = null;
+    if (ds.wrong) note = 'This panel needs the Warpspan data source (with a Viewer URL) as its query.';
+    else if (props.data.error) note = 'The Warpspan data source failed: ' + (props.data.error.message || 'unknown error');
+    else if (base && !origin) note = 'The data source’s Viewer URL must be an http(s) URL.';
+    else if (base && !wins.length) note = 'No timeline windows in this time range. Windows are kept every minute and around the slowest request; widen the time range or wait a minute.';
+
+    var bar = h('div', { style: { display: 'flex', gap: 6, overflowX: 'auto', whiteSpace: 'nowrap', paddingBottom: 6 } },
+      wins.map(function (w) {
+        var on = current && w.file === current.file;
+        return h('button', {
+          key: w.file, title: (w.trace ? 'trace ' + w.trace : '') + (w.node ? ' on ' + w.node : ''),
+          onClick: function () { setPicked(w.file); },
+          style: { font: 'inherit', fontSize: 12, padding: '2px 8px', borderRadius: 4, cursor: 'pointer',
+                   border: '1px solid ' + (on ? '#6e9fff' : 'rgba(128,128,128,.4)'), background: 'transparent',
+                   color: w.reason === 'slowest' ? '#ff9830' : 'inherit' },
+        }, label(w, many));
+      }).concat(all.length > MAX_BUTTONS ? [h('span', { key: 'more', style: { opacity: 0.7 } },
+        '+' + (all.length - MAX_BUTTONS) + ' older: narrow the time range')] : []));
+    var showFrame = !!(origin && !note);
+    return h('div', { style: { display: 'flex', flexDirection: 'column', width: props.width, height: props.height } },
+      wins.length ? bar : null,
+      note || error ? h('div', { style: { padding: '8px 4px', color: error ? '#ff5f5f' : 'inherit' } }, note || error) : null,
+      // Always mounted once there's a viewer, so the handshake isn't lost when
+      // the list is empty for a moment.
+      origin ? h('iframe', {
+        key: viewer, ref: iframe, title: 'Warpspan timeline', src: viewer + '/embed',
+        style: { flex: 1, border: 0, width: '100%', display: showFrame ? 'block' : 'none' },
+      }) : null);
+  }
+
+  return { plugin: new data.PanelPlugin(TimelinePanel) };
+});

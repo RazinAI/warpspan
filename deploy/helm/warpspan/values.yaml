@@ -45,6 +45,47 @@ timeline:
   storageSizeLimit: 2Gi
   port: 9099
 
+# Timeline gateway: one Deployment that keeps the windows every node's agent
+# uploads, and serves them to Grafana's Warpspan data source (in-cluster URL
+# http://<release>-warpspan-gateway.<namespace>:9099) and the timeline viewer.
+gateway:
+  enabled: true
+  maxBytes: 10737418240 # 10 GiB
+  maxAge: 168h
+  # Off by default: windows then live in an emptyDir and are lost when the
+  # gateway pod restarts. Turn on for a PersistentVolumeClaim (needs a
+  # StorageClass; set storageClass or have a default one).
+  persistence:
+    enabled: false
+    size: 20Gi
+    storageClass: ""
+  # Tokens: agents upload with uploadToken; reads (Grafana's data source, via
+  # a custom "Authorization: Bearer <readToken>" header) need readToken. Set
+  # both, or name a Secret with keys upload-token and read-token.
+  # The two must differ (the gateway refuses to start otherwise): Grafana's
+  # proxy forwards POSTs too, so the read token must not allow uploads.
+  uploadToken: ""
+  readToken: ""
+  existingSecret: ""
+  # Grafana origins allowed to embed the timeline viewer, e.g.
+  # [https://grafana.example.com]. Empty: any.
+  frameOrigins: []
+  # Browsers load the viewer (static code, no data) from the gateway: expose
+  # /embed and /perfetto here and set the data source's Viewer URL to it.
+  ingress:
+    enabled: false
+    className: ""
+    host: warpspan-timeline.example.com
+    annotations: {}
+    tls: []
+  nodeSelector: {}
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      memory: 512Mi
+
 # Schedule only on GPU nodes. The label is set by NVIDIA's GPU operator and
 # device plugin; change it to match your cluster.
 nodeSelector:

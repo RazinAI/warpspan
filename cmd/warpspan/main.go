@@ -59,6 +59,9 @@ func envOr(def string, names ...string) string {
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if len(os.Args) > 1 && os.Args[1] == "gateway" {
+		os.Exit(runGateway(log, os.Args[2:]))
+	}
 
 	headers := headerFlag{}
 	if v := envOr("", "OTEL_EXPORTER_OTLP_PROFILES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS"); v != "" {
@@ -93,6 +96,11 @@ func main() {
 	tlTriggers := flag.Bool("timeline-slowest", tdef.Triggers, "also keep a window around the slowest request (at most one per process every 10 s)")
 	tlMaxBytes := flag.Int64("timeline-max-bytes", 1<<30, "disk space for timeline windows; the oldest are deleted past it")
 	tlMaxAge := flag.Duration("timeline-max-age", 24*time.Hour, "timeline windows older than this are deleted")
+	tlPush := flag.String("timeline-push", envOr("", "WARPSPAN_TIMELINE_GATEWAY"),
+		"base URL of a timeline gateway (warpspan gateway) to upload windows to, e.g. http://warpspan-gateway:9099; "+
+			"then the agent serves no view of its own unless --timeline-listen is given (env WARPSPAN_TIMELINE_GATEWAY)")
+	tlToken := flag.String("timeline-push-token", envOr("", "WARPSPAN_TIMELINE_TOKEN"),
+		"bearer token for uploads to the gateway (env WARPSPAN_TIMELINE_TOKEN)")
 	spanStages := flag.Bool("span-cpu-stages", false,
 		"also put each span's NVTX stages (thread time, root frame \"cpu (NVTX ranges)\") in its span_gpu_time profile; "+
 			"the timeline shows them over time instead")
@@ -141,27 +149,44 @@ func main() {
 
 	srv := &server.Server{Collector: coll, Log: log, SpanStages: *spanStages}
 	var rec *timeline.Recorder
+	var pusher *timeline.Pusher
 	if *tlDir != "" {
 		topts := tdef
 		topts.Every, topts.Window, topts.Buffer, topts.Triggers = *tlEvery, max(*tlWindow, 10*time.Millisecond), *tlBuffer, *tlTriggers
-		store := &timeline.Store{Dir: *tlDir, MaxBytes: *tlMaxBytes, MaxAge: *tlMaxAge}
+		node := *nodeName
+		if node == "" { // window file names must be unique at a gateway
+			node, _ = os.Hostname()
+		}
+		store := &timeline.Store{Dir: *tlDir, MaxBytes: *tlMaxBytes, MaxAge: *tlMaxAge, Node: node}
+		listenSet := false
+		flag.Visit(func(f *flag.Flag) { listenSet = listenSet || f.Name == "timeline-listen" })
+		if *tlPush != "" {
+			pusher = timeline.NewPusher(store, *tlPush, *tlToken, log)
+			store.OnWrite = pusher.Push
+			if !listenSet {
+				*tlListen = ""
+			}
+		}
 		if err := os.MkdirAll(*tlDir, 0o755); err != nil {
 			log.Warn("timeline off: cannot create --timeline-dir", "dir", *tlDir, "err", err)
 		} else {
 			rec = timeline.New(topts, store)
 			srv.Timeline = rec
 			ui := *tlUI
-			if _, err := os.Stat(filepath.Join(ui, "index.html")); err != nil {
+			if _, err := os.Stat(filepath.Join(ui, "index.html")); err != nil && *tlListen != "" {
 				log.Warn("no Perfetto UI in --timeline-ui; windows are kept but the view can't show them", "dir", ui)
 				ui = ""
 			}
-			hs := &http.Server{Addr: *tlListen, Handler: timeline.Handler(store, ui), ReadHeaderTimeout: 10 * time.Second}
-			go func() {
-				if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-					log.Error("timeline view failed", "addr", *tlListen, "err", err)
-				}
-			}()
-			defer hs.Close()
+			if *tlListen != "" {
+				hs := &http.Server{Addr: *tlListen, Handler: timeline.Handler(store, ui, timeline.HandlerOptions{}),
+					ReadHeaderTimeout: 10 * time.Second}
+				go func() {
+					if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+						log.Error("timeline view failed", "addr", *tlListen, "err", err)
+					}
+				}()
+				defer hs.Close()
+			}
 			go func() {
 				t := time.NewTicker(time.Second)
 				defer t.Stop()
@@ -176,7 +201,7 @@ func main() {
 					}
 				}
 			}()
-			log.Info("timeline on", "dir", *tlDir, "view", "http://"+*tlListen+"/view", "every", topts.Every,
+			log.Info("timeline on", "dir", *tlDir, "listen", *tlListen, "gateway", *tlPush, "every", topts.Every,
 				"window", topts.Window, "slowest", topts.Triggers)
 		}
 	}
@@ -209,6 +234,9 @@ func main() {
 			flushWithin(shutdownFlushTimeout, true)
 			if rec != nil {
 				rec.Tick() // windows of processes that just closed
+			}
+			if pusher != nil {
+				pusher.Close(10 * time.Second)
 			}
 			return
 		}
@@ -266,4 +294,65 @@ func flush(ctx context.Context, log *slog.Logger, c *collect.Collector, g *group
 			log.Error("export failed; this part of the interval is dropped", "pid", pid, "err", err)
 		}
 	}
+}
+
+// runGateway is "warpspan gateway": the central timeline service. Agents
+// upload their windows to it (--timeline-push); it keeps them and serves them
+// to the Warpspan Grafana data source, and the viewer to the Warpspan panel.
+func runGateway(log *slog.Logger, args []string) int {
+	fs := flag.NewFlagSet("gateway", flag.ExitOnError)
+	dir := fs.String("dir", envOr("/var/lib/warpspan/gateway", "WARPSPAN_GATEWAY_DIR"), "where windows are kept")
+	listen := fs.String("listen", "0.0.0.0:9099", "address to serve on")
+	ui := fs.String("ui", envOr("/usr/share/warpspan/perfetto-ui", "WARPSPAN_TIMELINE_UI"), "directory with the Perfetto UI")
+	maxBytes := fs.Int64("max-bytes", 10<<30, "disk space for windows; the oldest are deleted past it")
+	maxAge := fs.Duration("max-age", 7*24*time.Hour, "windows written longer ago than this are deleted")
+	token := fs.String("upload-token", envOr("", "WARPSPAN_TIMELINE_TOKEN"),
+		"if set, agents must send it as a bearer token to upload (env WARPSPAN_TIMELINE_TOKEN)")
+	readToken := fs.String("read-token", envOr("", "WARPSPAN_GATEWAY_READ_TOKEN"),
+		"if set, listing and fetching windows needs it as a bearer token, which Grafana's Warpspan data source adds "+
+			"(env WARPSPAN_GATEWAY_READ_TOKEN); the viewer itself (/perfetto, /embed) stays open")
+	origins := fs.String("frame-origins", envOr("", "WARPSPAN_GATEWAY_FRAME_ORIGINS"),
+		"comma-separated Grafana origins (https://grafana.example.com) allowed to embed the timeline viewer; "+
+			"empty: any (env WARPSPAN_GATEWAY_FRAME_ORIGINS)")
+	fs.Parse(args)
+	if *readToken != "" && (*token == "" || *token == *readToken) {
+		// Grafana's data source proxy forwards POSTs too: with no upload token,
+		// or the same one, anyone who can query the data source could upload.
+		log.Error("--read-token needs a different --upload-token")
+		return 2
+	}
+	var frameOrigins []string
+	for _, o := range strings.Split(*origins, ",") {
+		if o = strings.TrimSpace(o); o != "" {
+			frameOrigins = append(frameOrigins, o)
+		}
+	}
+	if err := os.MkdirAll(*dir, 0o755); err != nil {
+		log.Error("cannot create --dir", "dir", *dir, "err", err)
+		return 1
+	}
+	if _, err := os.Stat(filepath.Join(*ui, "index.html")); err != nil {
+		log.Warn("no Perfetto UI in --ui; windows are kept but can't be viewed", "dir", *ui)
+		*ui = ""
+	}
+	store := &timeline.Store{Dir: *dir, MaxBytes: *maxBytes, MaxAge: *maxAge}
+	hs := &http.Server{Addr: *listen,
+		Handler: timeline.Handler(store, *ui, timeline.HandlerOptions{Uploads: true, UploadToken: *token,
+			ReadToken: *readToken, FrameOrigins: frameOrigins}),
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 2 * time.Minute}
+	log.Info("warpspan gateway started", "version", version, "listen", *listen, "dir", *dir, "upload_token", *token != "",
+		"read_token", *readToken != "", "frame_origins", frameOrigins)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), 20*time.Second) // let uploads finish
+		defer cancel()
+		hs.Shutdown(sctx)
+	}()
+	if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Error("gateway failed", "err", err)
+		return 1
+	}
+	return 0
 }

@@ -19,3 +19,14 @@ datasources:
         tags:
           - key: service.name
             value: service_name
+
+  # Timeline windows, from the Warpspan gateway (agents upload to it).
+  - name: Warpspan
+    type: razinai-warpspan-datasource
+    uid: warpspan
+    access: proxy
+    url: http://warpspan-gateway:9099
+    jsonData:
+      # Where browsers load the timeline viewer (code only) from; windows
+      # come through Grafana's proxy at the url above.
+      viewerUrl: http://localhost:9099

@@ -17,10 +17,12 @@ spec:
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- with .Values.podAnnotations }}
       annotations:
+        # Restart agents when the gateway tokens change.
+        checksum/tokens: {{ printf "%s/%s" .Values.gateway.existingSecret .Values.gateway.uploadToken | sha256sum }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
     spec:
       # The agent doesn't talk to the Kubernetes API.
       automountServiceAccountToken: false
@@ -53,7 +55,11 @@ spec:
             - --interval={{ .Values.interval }}
             {{- if .Values.timeline.enabled }}
             - --timeline-dir=/var/lib/warpspan/timeline
+            {{- if .Values.gateway.enabled }}
+            - --timeline-push=http://{{ printf "%s-gateway" (include "warpspan.fullname" .) | trunc 63 | trimSuffix "-" }}.{{ .Release.Namespace }}:9099
+            {{- else }}
             - --timeline-listen=0.0.0.0:{{ .Values.timeline.port }}
+            {{- end }}
             - --timeline-every={{ .Values.timeline.every }}
             - --timeline-window={{ .Values.timeline.window }}
             - --timeline-buffer={{ .Values.timeline.buffer }}
@@ -68,6 +74,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            {{- if and .Values.timeline.enabled .Values.gateway.enabled (or .Values.gateway.existingSecret .Values.gateway.uploadToken) }}
+            - name: WARPSPAN_TIMELINE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gateway.existingSecret | default (printf "%s-gateway" (include "warpspan.fullname" .) | trunc 63 | trimSuffix "-") }}
+                  key: upload-token
+                  optional: true
+            {{- end }}
             {{- if .Values.otlp.headersFromSecret.name }}
             - name: OTEL_EXPORTER_OTLP_HEADERS
               valueFrom:
@@ -82,7 +96,7 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- if .Values.timeline.enabled }}
+          {{- if and .Values.timeline.enabled (not .Values.gateway.enabled) }}
           ports:
             - name: timeline
               containerPort: {{ .Values.timeline.port }}

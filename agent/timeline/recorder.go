@@ -32,7 +32,7 @@ type Options struct {
 
 // DefaultOptions are the agent's defaults.
 func DefaultOptions() Options {
-	return Options{Buffer: 10 * time.Second, MaxEvents: 400_000, MaxEventsTotal: 1_200_000, Every: time.Minute,
+	return Options{Buffer: 10 * time.Second, MaxEvents: 600_000, MaxEventsTotal: 1_200_000, Every: time.Minute,
 		Window: time.Second, Lag: 3 * time.Second, Triggers: true, TriggerEvery: 5 * time.Second,
 		Margin: 20 * time.Millisecond}
 }

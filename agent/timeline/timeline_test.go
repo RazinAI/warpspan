@@ -1,10 +1,16 @@
 package timeline
 
 import (
+	"bytes"
 	"compress/gzip"
 	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -333,5 +339,128 @@ func TestRecorderWindows(t *testing.T) {
 	}
 	if d := slow.End.Sub(slow.Start); d < 300*time.Millisecond || d > 400*time.Millisecond {
 		t.Errorf("slowest window is %v long", d)
+	}
+}
+
+// An agent uploads to a gateway; reads need the read token, the viewer page doesn't.
+func TestGatewayUploadAndTokens(t *testing.T) {
+	gwStore := &Store{Dir: t.TempDir()}
+	ui := t.TempDir()
+	os.WriteFile(filepath.Join(ui, "index.html"), []byte("<html></html>"), 0o644)
+	gw := httptest.NewServer(Handler(gwStore, ui, HandlerOptions{Uploads: true, UploadToken: "up", ReadToken: "rd"}))
+	defer gw.Close()
+
+	// The agent writes a window locally and pushes it.
+	agentStore := &Store{Dir: t.TempDir(), Node: "gpu-node-1"}
+	pusher := NewPusher(agentStore, gw.URL, "up", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer pusher.Close(time.Second)
+	agentStore.OnWrite = pusher.Push
+	c, w, p := testWindow()
+	w.offset = time.Now().UnixNano() // the gateway refuses windows dated far from now
+	if err := agentStore.Write(p, w, c.build(p, w)); err != nil {
+		t.Fatal(err)
+	}
+	var list []WindowInfo
+	for i := 0; i < 100 && len(list) == 0; i++ {
+		time.Sleep(20 * time.Millisecond)
+		list, _ = gwStore.List("", time.Unix(0, 0), time.Now().Add(time.Hour))
+	}
+	if len(list) != 1 || list[0].Node != "gpu-node-1" || !strings.HasPrefix(list[0].File, "gpu-node-1-") {
+		t.Fatalf("gateway has %+v", list)
+	}
+
+	get := func(path, token string) int {
+		req, _ := http.NewRequest(http.MethodGet, gw.URL+path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := get("/api/windows", ""); got != http.StatusUnauthorized {
+		t.Errorf("list without read token: %d", got)
+	}
+	if got := get("/api/windows", "rd"); got != http.StatusOK {
+		t.Errorf("list with read token: %d", got)
+	}
+	if got := get("/files/"+list[0].File, "rd"); got != http.StatusOK {
+		t.Errorf("fetch with read token: %d", got)
+	}
+	if got := get("/embed", ""); got != http.StatusOK {
+		t.Errorf("viewer page needs no token: %d", got)
+	}
+	// Uploads need the upload token and a gzipped body.
+	post := func(token string, body []byte, meta string) int {
+		req, _ := http.NewRequest(http.MethodPost, gw.URL+"/api/windows", bytes.NewReader(body))
+		req.Header.Set("X-Warpspan-Window", meta)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, _ := http.DefaultClient.Do(req)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := post("", []byte{0x1f, 0x8b}, `{"file":"x.pftrace.gz"}`); got != http.StatusUnauthorized {
+		t.Errorf("upload without token: %d", got)
+	}
+	if got := post("up", []byte("not gzip"), `{"file":"x.pftrace.gz"}`); got != http.StatusBadRequest {
+		t.Errorf("upload of a non-gzip body: %d", got)
+	}
+	if got := post("up", []byte{0x1f, 0x8b}, `{"file":"../x.pftrace.gz"}`); got != http.StatusBadRequest {
+		t.Errorf("upload with a bad file name: %d", got)
+	}
+}
+
+// Windows written while the gateway is down are sent once it is back.
+func TestPusherRetries(t *testing.T) {
+	var up atomic.Bool
+	gwStore := &Store{Dir: t.TempDir()}
+	inner := Handler(gwStore, "", HandlerOptions{Uploads: true})
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !up.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	defer gw.Close()
+	agentStore := &Store{Dir: t.TempDir(), Node: "n"}
+	pusher := NewPusher(agentStore, gw.URL, "", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	agentStore.OnWrite = pusher.Push
+	c, w, p := testWindow()
+	w.offset = time.Now().UnixNano()
+	if err := agentStore.Write(p, w, c.build(p, w)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	up.Store(true)
+	pusher.Close(5 * time.Second) // sends what's pending
+	if list, _ := gwStore.List("", time.Unix(0, 0), time.Now().Add(time.Hour)); len(list) != 1 {
+		t.Fatalf("window not delivered after the gateway came back: %+v", list)
+	}
+}
+
+func TestWindowValidation(t *testing.T) {
+	now := time.Now()
+	ok := WindowInfo{File: "n-svc-1-2-periodic.pftrace.gz", Node: "n", Start: now.Add(-time.Minute), End: now}
+	if err := ok.validate(now); err != nil {
+		t.Fatal(err)
+	}
+	for name, w := range map[string]WindowInfo{
+		"other node's file": {File: "m-svc.pftrace.gz", Node: "n", Start: ok.Start, End: ok.End},
+		"end before start":  {File: ok.File, Node: "n", Start: now, End: now.Add(-time.Second)},
+		"far future":        {File: ok.File, Node: "n", Start: now.Add(48 * time.Hour), End: now.Add(49 * time.Hour)},
+		"long service":      {File: ok.File, Node: "n", Service: strings.Repeat("s", 300), Start: ok.Start, End: ok.End},
+	} {
+		if w.validate(now) == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if (&Store{}).Path(".pftrace.gz") != "" {
+		t.Error("empty file name accepted")
 	}
 }

@@ -1,0 +1,14 @@
+{
+  "type": "datasource",
+  "name": "Warpspan",
+  "id": "razinai-warpspan-datasource",
+  "metrics": true,
+  "info": {
+    "description": "Timeline windows from the Warpspan gateway, for the Warpspan timeline panel",
+    "author": { "name": "RazinAI" },
+    "keywords": ["gpu", "cuda", "timeline", "nvtx", "perfetto"],
+    "version": "0.1.0",
+    "updated": "2026-11-29"
+  },
+  "dependencies": { "grafanaDependency": ">=11.0.0", "plugins": [] }
+}

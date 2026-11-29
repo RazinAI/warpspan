@@ -68,7 +68,7 @@ flat, the traces panel is one row per span, the Gantt plugin is unmaintained).
   push/pop pair, measured before this is on by default.
 - The agent keeps a **rolling buffer** of raw events per process, capped per
   process and per node, oldest dropped first (~2.5 MB per second of Argus;
-  default 10 s and 400,000 events per process, 1.2 million events per node).
+  default 10 s and 600,000 events per process, 1.2 million events per node).
 - The agent keeps **windows** of the buffer:
   - periodic: 1 s every minute, a picture of normal operation;
   - triggered: around the slowest request of each interval and around any
@@ -128,11 +128,26 @@ stages are on the timeline, where time is on an axis.
 ## Steps
 
 Done: the timeline thread and rings in the library, protocol v3, the agent's
-buffer, windows (periodic and slowest request), gzipped Perfetto files on
-disk, the viewer page, and a Grafana dashboard that embeds it (a text panel
-with an iframe; Grafana's HTML sanitizer must be off). The index span in Tempo
-is not done: the view lists windows from the agent directly. Kubernetes uses
-an emptyDir and port-forward until step 3.
+buffer, windows (periodic and slowest request), gzipped Perfetto files, and
+(steps 3 and 4 as revised below) a gateway and two Grafana plugins.
+
+Revised steps 3 and 4 (2026-11-29). A Grafana text panel with an iframe
+needed HTML sanitizing off and had browsers talk to agents directly; both
+block adoption on a shared Grafana. A native timeline renderer would rebuild
+Perfetto. Instead:
+
+- `warpspan gateway` keeps the windows agents upload (`--timeline-push`) on
+  one volume, and serves them and the Perfetto UI. Tokens for uploads and
+  reads are optional. Object storage instead of a volume is future work.
+- A Warpspan data source plugin lists and fetches windows through Grafana's
+  data source proxy, so Grafana's login applies. A Warpspan timeline panel
+  plugin frames the viewer from the gateway's `/embed` page (static code, no
+  data; Grafana itself sends `X-Frame-Options: deny` and sandboxes proxied
+  HTML, so the viewer can't come through Grafana) and posts each window to it.
+  The plugins are plain AMD modules with no build step; they need
+  `allow_loading_unsigned_plugins` until they are signed by Grafana.
+- The index span in Tempo is not built; the data source lists windows from the
+  gateway.
 
 0. **Spike, offline:** the agent writes a few seconds of raw events to a file
    (`--dump-window`); a small converter turns it into a Perfetto trace that

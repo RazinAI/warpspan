@@ -28,3 +28,16 @@ change your pods (a mutating webhook that would do it doesn't exist yet):
 
 hostPath volumes need the "privileged" Pod Security level in both namespaces.
 Docs: https://warpspan.docs.razin.ai/docs/deploy/kubernetes
+{{- if and .Values.timeline.enabled .Values.gateway.enabled }}
+
+Timeline: agents upload windows to {{ printf "%s-gateway" (include "warpspan.fullname" .) | trunc 63 | trimSuffix "-" }}.{{ .Release.Namespace }}:9099.
+In Grafana: install the plugins from deploy/grafana-plugins (allow them with
+allow_loading_unsigned_plugins = razinai-warpspan-datasource,razinai-warpspan-panel),
+add a Warpspan data source with URL
+  http://{{ printf "%s-gateway" (include "warpspan.fullname" .) | trunc 63 | trimSuffix "-" }}.{{ .Release.Namespace }}:9099
+and a Viewer URL your browsers reach the gateway at ({{ if .Values.gateway.ingress.enabled }}https://{{ .Values.gateway.ingress.host }}{{ else }}e.g. kubectl -n {{ .Release.Namespace }} port-forward svc/{{ printf "%s-gateway" (include "warpspan.fullname" .) | trunc 63 | trimSuffix "-" }} 9099:9099, then http://localhost:9099{{ end }}),
+then import deploy/grafana-dashboards/warpspan.json.
+{{- if not .Values.gateway.persistence.enabled }}
+Windows are kept in an emptyDir: they are lost when the gateway restarts (gateway.persistence.enabled).
+{{- end }}
+{{- end }}

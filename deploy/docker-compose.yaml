@@ -42,16 +42,30 @@ services:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
       GF_AUTH_DISABLE_LOGIN_FORM: "true"
-      # The Warpspan dashboard's timeline panel embeds the agent's timeline
-      # view in an iframe, which Grafana's HTML sanitizer would strip.
-      GF_PANELS_DISABLE_SANITIZE_HTML: "true"
+      # The Warpspan data source and timeline panel (deploy/grafana-plugins)
+      # aren't signed yet; allow just these two.
+      GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS: razinai-warpspan-datasource,razinai-warpspan-panel
     volumes:
+      - ./grafana-plugins/razinai-warpspan-datasource:/var/lib/grafana/plugins/razinai-warpspan-datasource:ro
+      - ./grafana-plugins/razinai-warpspan-panel:/var/lib/grafana/plugins/razinai-warpspan-panel:ro
       - ./grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
       - ./grafana-dashboards.yaml:/etc/grafana/provisioning/dashboards/warpspan.yaml:ro
       - ./grafana-dashboards:/var/lib/grafana/dashboards/warpspan:ro
     ports:
       - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
-    depends_on: [pyroscope, tempo]
+    depends_on: [pyroscope, tempo, warpspan-gateway]
+
+  # Keeps the timeline windows agents upload (--timeline-push) and serves them,
+  # with the Perfetto viewer, to Grafana's Warpspan data source and panel.
+  warpspan-gateway:
+    build:
+      context: ..
+      dockerfile: agent/Dockerfile
+    command: ["gateway", "--dir=/var/lib/warpspan/gateway", "--frame-origins=http://localhost:3000,http://127.0.0.1:3000"]
+    volumes:
+      - gateway:/var/lib/warpspan/gateway
+    ports:
+      - "127.0.0.1:9099:9099" # for agents on the host: --timeline-push http://127.0.0.1:9099
 
   agent:
     profiles: [agent]
@@ -59,13 +73,12 @@ services:
       context: ..
       dockerfile: agent/Dockerfile
     command: ["--socket=/var/run/warpspan/warpspan.sock", "--otlp-endpoint=http://otel-collector:4317",
-              "--timeline-listen=0.0.0.0:9099"]
+              "--timeline-push=http://warpspan-gateway:9099"]
     volumes:
       - ./run:/var/run/warpspan
       - timeline:/var/lib/warpspan/timeline
-    ports:
-      - "127.0.0.1:9099:9099" # timeline view, embedded by the Warpspan dashboard
-    depends_on: [otel-collector]
+    depends_on: [otel-collector, warpspan-gateway]
 
 volumes:
   timeline:
+  gateway:
