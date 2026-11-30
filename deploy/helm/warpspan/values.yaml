@@ -26,6 +26,15 @@ otlp:
 # How often the agent exports profiles.
 interval: 10s
 
+# When GPU processes record.
+#   always:    all the time (the default).
+#   triggered: they stay idle (library loaded, hooks off) until a recording is
+#              started for a while: POST /api/record?for=5m&service=<name> on the
+#              gateway (an alert's webhook, with the gateway's upload token), or
+#              "warpspan record". Needs the gateway. Also set
+#              WARPSPAN_RECORD=triggered on the GPU pods, so they start idle.
+record: always
+
 # Host directory for the agent's socket. GPU pods mount the same path.
 socketDir: /var/run/warpspan
 

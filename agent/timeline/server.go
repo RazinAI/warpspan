@@ -100,6 +100,9 @@ func Handler(store *Store, uiDir string, opts HandlerOptions) http.Handler {
 		viewPage.Execute(w, map[string]any{"Service": service, "From": from.UnixMilli(), "To": to.UnixMilli(),
 			"HasUI": uiDir != ""})
 	})
+	if opts.Record != nil {
+		mux.Handle("/api/record", opts.Record)
+	}
 	return mux
 }
 
@@ -114,6 +117,8 @@ type HandlerOptions struct {
 	// FrameOrigins, if set, are the Grafana origins (https://grafana.example)
 	// allowed to frame /embed and post traces to it.
 	FrameOrigins []string
+	// Record, if set, serves /api/record (starting and stopping recordings).
+	Record http.Handler
 }
 
 func readAllowed(opts HandlerOptions, w http.ResponseWriter, r *http.Request) bool {

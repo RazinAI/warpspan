@@ -5,9 +5,12 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,6 +23,7 @@ import (
 	"github.com/RazinAI/warpspan/agent/collect"
 	"github.com/RazinAI/warpspan/agent/group"
 	"github.com/RazinAI/warpspan/agent/otlp"
+	"github.com/RazinAI/warpspan/agent/record"
 	"github.com/RazinAI/warpspan/agent/server"
 	"github.com/RazinAI/warpspan/agent/timeline"
 )
@@ -61,6 +65,9 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if len(os.Args) > 1 && os.Args[1] == "gateway" {
 		os.Exit(runGateway(log, os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "record" {
+		os.Exit(runRecord(os.Args[2:]))
 	}
 
 	headers := headerFlag{}
@@ -104,6 +111,10 @@ func main() {
 	spanStages := flag.Bool("span-cpu-stages", false,
 		"also put each span's NVTX stages (thread time, root frame \"cpu (NVTX ranges)\") in its span_gpu_time profile; "+
 			"the timeline shows them over time instead")
+	recordMode := flag.String("record", envOr(string(record.Always), "WARPSPAN_RECORD"),
+		"always: processes record all the time; triggered: they stay idle until a recording is started "+
+			"(POST /api/record on the gateway or on --timeline-listen, or \"warpspan record\"). "+
+			"Set WARPSPAN_RECORD=triggered on the GPU processes too, so they start idle (env WARPSPAN_RECORD)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -121,6 +132,11 @@ func main() {
 	mode, err := group.ParseMode(*spanProfiles)
 	if err != nil {
 		log.Error("invalid --span-profiles", "err", err)
+		os.Exit(2)
+	}
+	rmode, err := record.ParseMode(*recordMode)
+	if err != nil {
+		log.Error("invalid --record", "err", err)
 		os.Exit(2)
 	}
 	gopts := group.DefaultOptions()
@@ -142,12 +158,17 @@ func main() {
 		os.Exit(1)
 	}
 	log.Info("warpspan agent started", "version", version, "socket", *socket, "otlp_endpoint", *endpoint, "interval", *interval,
-		"span_profiles", mode, "exemplars", gopts.Exemplars)
+		"span_profiles", mode, "exemplars", gopts.Exemplars, "record", rmode)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv := &server.Server{Collector: coll, Log: log, SpanStages: *spanStages}
+	ctrl := record.New(rmode, log)
+	go ctrl.Run(ctx)
+	if rmode == record.Triggered && *tlPush != "" {
+		go record.Poll(ctx, ctrl, *tlPush, *tlToken, 2*time.Second, log)
+	}
+	srv := &server.Server{Collector: coll, Log: log, SpanStages: *spanStages, Record: ctrl}
 	var rec *timeline.Recorder
 	var pusher *timeline.Pusher
 	if *tlDir != "" {
@@ -178,7 +199,22 @@ func main() {
 				ui = ""
 			}
 			if *tlListen != "" {
-				hs := &http.Server{Addr: *tlListen, Handler: timeline.Handler(store, ui, timeline.HandlerOptions{}),
+				// Recordings can be started here without a token only on a
+				// loopback address (and never by a web page: those send Origin).
+				// On any other address it needs --timeline-push-token.
+				host, _, _ := net.SplitHostPort(*tlListen)
+				ip := net.ParseIP(host)
+				loopback := host == "localhost" || (ip != nil && ip.IsLoopback())
+				local := func(w http.ResponseWriter, r *http.Request, write bool) bool {
+					ok := !write || (r.Header.Get("Origin") == "" && (loopback ||
+						(*tlToken != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+*tlToken)) == 1)))
+					if !ok {
+						http.Error(w, "starting a recording here needs a loopback --timeline-listen or the --timeline-push-token", http.StatusForbidden)
+					}
+					return ok
+				}
+				hs := &http.Server{Addr: *tlListen,
+					Handler:           timeline.Handler(store, ui, timeline.HandlerOptions{Record: ctrl.Handler(local)}),
 					ReadHeaderTimeout: 10 * time.Second}
 				go func() {
 					if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -336,9 +372,26 @@ func runGateway(log *slog.Logger, args []string) int {
 		*ui = ""
 	}
 	store := &timeline.Store{Dir: *dir, MaxBytes: *maxBytes, MaxAge: *maxAge}
+	// Recordings started here (an alert's webhook) reach the agents that poll
+	// this gateway. Starting one needs the upload token, never the read token:
+	// Grafana's data source proxy adds that one to anybody's request.
+	ctrl := record.New(record.Triggered, log)
+	bearer := func(r *http.Request, tok string) bool {
+		return subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+tok)) == 1
+	}
+	recordAllowed := func(w http.ResponseWriter, r *http.Request, write bool) bool {
+		ok := *token == "" || bearer(r, *token)
+		if !write {
+			ok = *readToken == "" || bearer(r, *readToken) || (*token != "" && bearer(r, *token))
+		}
+		if !ok {
+			http.Error(w, "bad token", http.StatusUnauthorized)
+		}
+		return ok
+	}
 	hs := &http.Server{Addr: *listen,
 		Handler: timeline.Handler(store, *ui, timeline.HandlerOptions{Uploads: true, UploadToken: *token,
-			ReadToken: *readToken, FrameOrigins: frameOrigins}),
+			ReadToken: *readToken, FrameOrigins: frameOrigins, Record: ctrl.Handler(recordAllowed)}),
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 2 * time.Minute}
 	log.Info("warpspan gateway started", "version", version, "listen", *listen, "dir", *dir, "upload_token", *token != "",
 		"read_token", *readToken != "", "frame_origins", frameOrigins)
@@ -354,5 +407,53 @@ func runGateway(log *slog.Logger, args []string) int {
 		log.Error("gateway failed", "err", err)
 		return 1
 	}
+	return 0
+}
+
+// runRecord is "warpspan record": starts (or stops) a recording on a gateway
+// or on an agent's --timeline-listen address, for agents in --record=triggered.
+func runRecord(args []string) int {
+	fs := flag.NewFlagSet("record", flag.ExitOnError)
+	target := fs.String("url", envOr("http://127.0.0.1:9099", "WARPSPAN_TIMELINE_GATEWAY"),
+		"the gateway, or an agent's --timeline-listen address (env WARPSPAN_TIMELINE_GATEWAY)")
+	token := fs.String("token", envOr("", "WARPSPAN_TIMELINE_TOKEN"), "the gateway's upload token (env WARPSPAN_TIMELINE_TOKEN)")
+	dur := fs.Duration("for", record.DefaultFor, "how long to record (up to 1h)")
+	service := fs.String("service", "", "only this service.name; empty: every service")
+	stop := fs.Bool("stop", false, "stop the recording instead")
+	status := fs.Bool("status", false, "only show the running recordings")
+	fs.Parse(args)
+	q := url.Values{}
+	if *service != "" {
+		q.Set("service", *service)
+	}
+	method := http.MethodPost
+	switch {
+	case *status:
+		method = http.MethodGet
+	case *stop:
+		method = http.MethodDelete
+	default:
+		q.Set("for", dur.String())
+	}
+	req, err := http.NewRequest(method, strings.TrimRight(*target, "/")+"/api/record?"+q.Encode(), nil)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "warpspan record:", err)
+		return 2
+	}
+	if *token != "" {
+		req.Header.Set("Authorization", "Bearer "+*token)
+	}
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "warpspan record:", err)
+		return 1
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "warpspan record: %s: %s", resp.Status, body)
+		return 1
+	}
+	os.Stdout.Write(body)
 	return 0
 }

@@ -18,6 +18,10 @@ description: What Warpspan doesn't see yet, and where it drops data on purpose.
 - In Python before 3.14, asyncio tasks and thread pools running a copied context switch spans without telling the bridge, so their kernels can get the span last attached on that thread. 3.14 fixes this in the main interpreter.
 - When one kernel serves many requests, as in batched serving such as vLLM, it can still carry only one span. How to attribute a batch to its requests isn't designed yet; expect those kernels to show up unlinked.
 
+## Overhead
+
+Recording adds about 5 µs of CPU time to every kernel launch (measured in a loop of tiny kernels on one machine; see [Recording on demand](/docs/recording)). An app whose GPU is the limit hides most of it; one that launches many small kernels from a busy thread doesn't. If that matters, keep Warpspan idle and record only when an alert asks for it. Idle costs nothing measurable until a process's first recording, and about a fifth of the recording cost after it.
+
 ## Dropping instead of slowing down
 
 Warpspan is meant to stay on in production, so it drops data rather than slow the app:

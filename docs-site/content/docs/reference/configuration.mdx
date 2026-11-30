@@ -12,6 +12,7 @@ Set in the environment of the app process. The library reads them once, when CUD
 | `CUDA_INJECTION64_PATH` | none | Path to `libwarpspan.so`. Setting it is what turns Warpspan on. |
 | `NVTX_INJECTION64_PATH` | none | The same path again records [NVTX ranges](/docs/nvtx) as labels above each kernel. Read by NVTX on the first NVTX call. |
 | `WARPSPAN_NVTX_MAX_LABELS` | `16384` | Most distinct NVTX label paths per process. Past it, new labels are recorded as `(more NVTX labels)`. |
+| `WARPSPAN_RECORD` | `always` | `triggered` starts the library idle: loaded, with its hooks off, until the agent asks for a recording, and idle again whenever no agent is connected. See [Recording on demand](/docs/recording). |
 | `WARPSPAN_TIMELINE` | on | `0` turns off the [timeline](/docs/timeline) events (every NVTX range and span change, each kernel's launch time). |
 | `WARPSPAN_NVTX_MAX_CHILDREN` | `64` | Different labels under one NVTX range before a new one that differs from 8 siblings only in its last number has it replaced by `#` (`decode s3 f120` → `decode s3 f#`); past 4 times this, every number. |
 | `WARPSPAN_SOCKET` | `/var/run/warpspan/warpspan.sock` | The agent's socket. Empty means don't send. Paths over 107 bytes are rejected. |
@@ -35,6 +36,7 @@ Without `OTEL_SERVICE_NAME` or a `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, t
 | `--otlp-header k=v` | `OTEL_EXPORTER_OTLP_HEADERS` | | gRPC metadata. Repeat the flag for several. |
 | `--interval` | | `10s` | How often to export. |
 | `--node-name` | `NODE_NAME` | | Added as `k8s.node.name` to every profile. |
+| `--record` | `WARPSPAN_RECORD` | `always` | `triggered`: processes stay idle until a recording is started with `POST /api/record` (on the gateway given by `--timeline-push`, or on `--timeline-listen`) or `warpspan record`. See [Recording on demand](/docs/recording). |
 | `--span-profiles` | | `grouped` | Per-span GPU profiles: `grouped` (about one row per span instead of one per kernel), `full` (every kernel of every span) or `off`. See [Span profiles and cost](/docs/span-profiles). |
 | `--exemplars` | | `1` | In `grouped` mode, how many of the slowest spans per process per interval keep every kernel. |
 | `--span-cpu-stages` | | `false` | Also put each span's NVTX stages (thread time, under `cpu (NVTX ranges)`) in its `span_gpu_time` profile. The timeline shows them over time instead. |

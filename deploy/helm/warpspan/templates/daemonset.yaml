@@ -53,6 +53,7 @@ spec:
             - --socket={{ .Values.socketDir }}/warpspan.sock
             - --otlp-endpoint={{ .Values.otlp.endpoint }}
             - --interval={{ .Values.interval }}
+            - --record={{ .Values.record }}
             {{- if .Values.timeline.enabled }}
             - --timeline-dir=/var/lib/warpspan/timeline
             {{- if .Values.gateway.enabled }}

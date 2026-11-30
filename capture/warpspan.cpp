@@ -78,6 +78,7 @@ constexpr size_t kActivityBufferSize = 2u << 20;  // 2 MiB per CUPTI buffer
 constexpr uint32_t kLaunchSlots = 1u << 17;       // must be a power of two
 constexpr uint64_t kReconnectIntervalMs = 2000;
 constexpr int kFlushIntervalMs = 1000;
+constexpr int kControlIntervalMs = 100;  // divides kFlushIntervalMs
 
 // ---------------------------------------------------------------------------
 // Logging (stderr only; stdout belongs to the app)
@@ -321,11 +322,23 @@ struct NvtxFrame {
   // out of this span's stage, or the parent span counts it twice once the
   // child's rows are added to it.
   uint64_t other_stage_ns;
+  uint32_t epoch;  // the recording epoch child_ns and other_stage_ns were counted in
 };
 
 // Off when WARPSPAN_DISABLE is set, CUPTI couldn't start, or in a forked
 // child: then the per-span stores aren't filled at all.
 std::atomic<bool> g_collect_off{false};
+
+// The recording switch. Idle, the library stays loaded but its kernel launch
+// hooks and CUPTI's kernel records are off, and NVTX ranges only keep their
+// stack. The agent switches it with Control messages; WARPSPAN_RECORD=triggered
+// starts idle (and goes back to idle whenever no agent is connected).
+std::atomic<bool> g_recording{true};
+std::atomic<uint64_t> g_record_since_ns{0};  // CLOCK_MONOTONIC when recording last started
+std::atomic<uint32_t> g_record_epoch{1};     // changes at every start
+bool g_start_idle = false;                   // set once at init
+
+inline bool recording() { return g_recording.load(std::memory_order_relaxed); }
 
 uint64_t monotonic_ns() {
   timespec ts{};
@@ -358,6 +371,7 @@ struct ThreadRing {
   std::atomic<uint64_t> dropped{0};
   std::atomic<bool> dead{false};  // the owner thread exited
   uint32_t tid = 0;
+  uint32_t epoch = 0;  // owner thread only: the recording epoch of its last event
   TimelineEvent ev[kRingSize];
 };
 
@@ -380,10 +394,8 @@ ThreadRing *new_ring() {
   return r;
 }
 
-inline void timeline_push(uint32_t kind, uint32_t path, uint64_t start, uint64_t end, const uint64_t *span_w) {
-  if (!g_timeline_on.load(std::memory_order_relaxed)) return;
-  ThreadRing *r = t_ring;
-  if (!r && !(r = new_ring())) return;
+inline void ring_push(ThreadRing *r, uint32_t kind, uint32_t path, uint64_t start, uint64_t end,
+                      const uint64_t *span_w) {
   const uint64_t h = r->head.load(std::memory_order_relaxed);
   if (h - r->tail.load(std::memory_order_acquire) >= kRingSize) {
     r->dropped.fetch_add(1, std::memory_order_relaxed);
@@ -398,6 +410,26 @@ inline void timeline_push(uint32_t kind, uint32_t path, uint64_t start, uint64_t
   e.trace[1] = span_w ? span_w[1] : 0;
   e.span = span_w ? span_w[2] : 0;
   r->head.store(h + 1, std::memory_order_release);
+}
+
+// The calling thread's ring while recording, or null. A thread's first event
+// since recording (re)started is preceded by the span it is in, which was
+// set while nothing was recorded.
+inline ThreadRing *timeline_ring(bool span_event = false) {
+  if (!g_timeline_on.load(std::memory_order_relaxed) || !recording()) return nullptr;
+  ThreadRing *r = t_ring;
+  if (!r && !(r = new_ring())) return nullptr;
+  const uint32_t epoch = g_record_epoch.load(std::memory_order_relaxed);
+  if (r->epoch != epoch) {
+    r->epoch = epoch;
+    if (!span_event && t_span.valid())
+      ring_push(r, wire::kEventSpan, kRootPath, g_record_since_ns.load(std::memory_order_relaxed), 0, t_span.w);
+  }
+  return r;
+}
+
+inline void timeline_push(uint32_t kind, uint32_t path, uint64_t start, uint64_t end, const uint64_t *span_w) {
+  if (ThreadRing *r = timeline_ring(kind == wire::kEventSpan)) ring_push(r, kind, path, start, end, span_w);
 }
 
 // A span's stages (its outermost NVTX ranges) are also counted per (span,
@@ -541,7 +573,7 @@ int nvtx_push(const void *domain, const char *text, size_t len) {
   if (len == 0) text = "(unnamed range)", len = std::strlen(text);
   const uint32_t id = intern_label(parent, text, len);
   const bool sv = t_span.valid();
-  s.f[s.depth++] = NvtxFrame{domain, id, monotonic_ns(), 0, sv ? t_span.w[2] : 0, {sv ? t_span.w[0] : 0, sv ? t_span.w[1] : 0}, 0};
+  s.f[s.depth++] = NvtxFrame{domain, id, monotonic_ns(), 0, sv ? t_span.w[2] : 0, {sv ? t_span.w[0] : 0, sv ? t_span.w[1] : 0}, 0, 0};
   t_path = id;
   return s.depth - 1;
 }
@@ -558,8 +590,20 @@ int nvtx_pop(const void *domain) {
   while (i >= 0 && s.f[i].domain != domain) i--;  // usually the top
   if (i < 0) return -1;
   // Self time: the range's duration minus that of ranges nested inside it.
+  // Idle: only the stack is kept. A range open when recording started counts
+  // from that moment.
+  const bool rec = recording();
+  // Time counted inside a frame during an earlier recording doesn't belong
+  // to this one.
+  const uint32_t epoch = g_record_epoch.load(std::memory_order_relaxed);
+  auto fresh = [epoch](NvtxFrame &f) -> NvtxFrame & {
+    if (f.epoch != epoch) f.child_ns = f.other_stage_ns = 0, f.epoch = epoch;
+    return f;
+  };
+  fresh(s.f[i]);
   const uint64_t now = monotonic_ns();
-  const uint64_t dur = now > s.f[i].start_ns ? now - s.f[i].start_ns : 0;
+  const uint64_t began = std::max(s.f[i].start_ns, g_record_since_ns.load(std::memory_order_relaxed));
+  const uint64_t dur = rec && now > began ? now - began : 0;
   // Popped out of order: the range above it stays open and moves to the
   // parent, which gets its whole duration when it ends. Leave that part out
   // here, so it's counted once.
@@ -567,10 +611,10 @@ int nvtx_pop(const void *domain) {
   if (i + 1 < s.depth) over = std::min(dur, now > s.f[i + 1].start_ns ? now - s.f[i + 1].start_ns : 0);
   const uint64_t inside = s.f[i].child_ns + over;
   const uint64_t self = dur > inside ? dur - inside : 0;
-  record_range(s.f[i].path, self);
-  {
+  if (rec) {
+    record_range(s.f[i].path, self);
     const uint64_t w[3] = {s.f[i].trace[0], s.f[i].trace[1], s.f[i].span_id};
-    timeline_push(wire::kEventRange, s.f[i].path, s.f[i].start_ns, now, w);
+    timeline_push(wire::kEventRange, s.f[i].path, began, now, w);
   }
   // Per span, only the span's stages: ranges pushed and popped while it was
   // current, directly inside it (not inside another of its ranges), with
@@ -583,10 +627,10 @@ int nvtx_pop(const void *domain) {
     if (i > 0 && s.f[i - 1].span_id != 0) {
       int j = i - 1;
       while (j > 0 && s.f[j - 1].span_id == s.f[i - 1].span_id) j--;
-      s.f[j].other_stage_ns += whole;
+      fresh(s.f[j]).other_stage_ns += whole;
     }
   }
-  if (i > 0) s.f[i - 1].child_ns += dur - over;
+  if (i > 0) fresh(s.f[i - 1]).child_ns += dur - over;
   // Ranges of other domains above the popped one get re-parented.
   for (int j = i; j + 1 < s.depth; j++) {
     const uint32_t old_parent = s.f[j].path, old_id = s.f[j + 1].path;
@@ -675,6 +719,9 @@ inline void record_launch(uint32_t corr) {
   const SpanCtx s = t_span;
   const uint32_t path = t_path;
   const bool tl = g_timeline_on.load(std::memory_order_relaxed);
+  // A thread already in a span when recording started has to say so first.
+  // Only with a ring it already has (a span change makes one): no allocation here.
+  if (tl && t_ring) timeline_ring();
   const uint64_t now = tl ? monotonic_ns() : 0;  // vDSO clock read, ~20 ns
   const uint32_t tid = tl ? thread_tid() : 0;
   slot.corr.store(0, std::memory_order_relaxed);
@@ -741,6 +788,8 @@ Bytes build_hello() {
     if (v && *v) kv.emplace_back(std::string("env.") + name, std::string(v).substr(0, 4096));
   }
 
+  kv.emplace_back(wire::kHelloControlKey, "1");  // this library reads Control messages
+
   Bytes payload;
   payload.u32(static_cast<uint32_t>(kv.size()));
   for (auto &[k, v] : kv) {
@@ -774,6 +823,7 @@ struct State {
   // Guarded by out_mu.
   std::mutex out_mu;
   int fd = -1;
+  int control = -1;  // the agent's last Control on this connection: 1 record, 0 idle, -1 none yet
   // After a send wait times out, no send waits again until this time: a
   // slow-but-alive agent costs one kSendWaitMs per second at most, not one
   // per message (out_mu is held during the wait, and CUPTI needs it).
@@ -795,7 +845,7 @@ std::atomic<bool> g_ready{false};
 bool g_ready_for_stores() { return g_ready.load(std::memory_order_acquire); }
 
 bool collecting() {
-  if (g_collect_off.load(std::memory_order_relaxed)) return false;
+  if (g_collect_off.load(std::memory_order_relaxed) || !recording()) return false;
   return !(g_ready.load(std::memory_order_acquire) && g->disabled.load(std::memory_order_relaxed));
 }
 
@@ -804,6 +854,33 @@ bool collecting() {
 void close_socket_locked() {
   if (g->fd >= 0) close(g->fd);
   g->fd = -1;
+  g->control = -1;
+}
+
+// Reads the agent's Control messages (out_mu held) and returns whether to
+// record now: what the agent last said on this connection, else how the
+// library was started. With WARPSPAN_RECORD=triggered and no agent, idle.
+bool read_control_locked() {
+  while (g->fd >= 0) {
+    uint8_t buf[64];
+    const ssize_t n = recv(g->fd, buf, sizeof buf, MSG_DONTWAIT);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+    if (n <= 0) {  // the agent is gone
+      log("lost connection to agent, will reconnect");
+      close_socket_locked();
+      break;
+    }
+    uint32_t magic, flags;
+    uint16_t type;
+    if (static_cast<size_t>(n) < wire::kHeaderSize + wire::kControlSize) continue;
+    std::memcpy(&magic, buf, 4);
+    std::memcpy(&type, buf + 6, 2);
+    std::memcpy(&flags, buf + wire::kHeaderSize, 4);
+    if (magic == wire::kMagic && type == wire::kControl) g->control = (flags & wire::kControlRecord) ? 1 : 0;
+  }
+  if (g->fd >= 0 && g->control >= 0) return g->control == 1;
+  return !g_start_idle;
 }
 
 // Kernel batches arrive in bursts (a full 2 MiB CUPTI buffer becomes ~35
@@ -861,6 +938,7 @@ void connect_locked() {
     return;
   }
   g->fd = fd;
+  g->control = -1;
   if (!send_locked(g->hello)) {
     close_socket_locked();  // the agent rejects kernels without a hello
     return;
@@ -1464,9 +1542,10 @@ void flush_activity(uint32_t flags) {
   cuptiActivityFlushAll(flags);
 }
 
-bool start_cupti(CUpti_SubscriberHandle *subscriber) {
-  if (!CUPTI_OK(cuptiSubscribe(subscriber, on_api_callback, nullptr))) return false;
+CUpti_SubscriberHandle g_subscriber = nullptr;
 
+// Turns the kernel launch hooks on or off.
+void enable_launch_callbacks(uint32_t on) {
   const CUpti_CallbackId runtime_launches[] = {
       CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000,
       CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_ptsz_v7000,
@@ -1493,32 +1572,106 @@ bool start_cupti(CUpti_SubscriberHandle *subscriber) {
 #endif
   };
   for (CUpti_CallbackId id : runtime_launches)
-    CUPTI_OK(cuptiEnableCallback(1, *subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, id));
+    CUPTI_OK(cuptiEnableCallback(on, g_subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, id));
   for (CUpti_CallbackId id : driver_launches)
-    CUPTI_OK(cuptiEnableCallback(1, *subscriber, CUPTI_CB_DOMAIN_DRIVER_API, id));
+    CUPTI_OK(cuptiEnableCallback(on, g_subscriber, CUPTI_CB_DOMAIN_DRIVER_API, id));
+}
 
-  if (!CUPTI_OK(cuptiActivityRegisterCallbacks(on_buffer_requested, on_buffer_completed)) ||
-      !CUPTI_OK(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL))) {
-    cuptiUnsubscribe(*subscriber);
+// Subscribes to CUPTI; with record, also starts recording. Idle, CUPTI is
+// attached with nothing enabled.
+bool start_cupti(bool record) {
+  if (!CUPTI_OK(cuptiSubscribe(&g_subscriber, on_api_callback, nullptr))) return false;
+  if (!CUPTI_OK(cuptiActivityRegisterCallbacks(on_buffer_requested, on_buffer_completed))) {
+    cuptiUnsubscribe(g_subscriber);
+    return false;
+  }
+  g_record_since_ns.store(monotonic_ns());
+  g_recording.store(record);
+  if (!record) return true;
+  enable_launch_callbacks(1);
+  if (!CUPTI_OK(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL))) {
+    cuptiUnsubscribe(g_subscriber);
     return false;
   }
   return true;
+}
+
+void send_span_parents();
+void send_nvtx_times();
+void send_span_ranges();
+
+// Starts or stops recording. Runs on the flush thread only.
+void set_recording(bool on) {
+  if (recording() == on) return;
+  {
+    // flush_mu: not while the exit handler's last flush runs, nor after it
+    // (CUDA may be torn down).
+    std::lock_guard<std::mutex> lock(g->flush_mu);
+    if (g->disabled.load(std::memory_order_relaxed)) return;
+    if (on) {
+      // CUPTI refused before (another profiler attached?): try again only
+      // every 30 s, not at every check.
+      static uint64_t retry_at_ms = 0;
+      if (monotonic_ms() < retry_at_ms) return;
+      enable_launch_callbacks(1);  // before the records, so no kernel arrives without its launch
+      if (!CUPTI_OK(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL))) {
+        enable_launch_callbacks(0);
+        retry_at_ms = monotonic_ms() + 30000;
+        log("cannot start recording; trying again in 30 s");
+        return;
+      }
+      const uint64_t now = monotonic_ns();
+      g_record_since_ns.store(now);
+      g_record_epoch.fetch_add(1);
+      g_recording.store(true);
+      if (g_timeline_on.load(std::memory_order_relaxed)) {
+        ThreadRing *r = t_ring;
+        if (r || (r = new_ring())) ring_push(r, wire::kEventRecord, kRootPath, now, 0, nullptr);
+      }
+    } else {
+      CUPTI_OK(cuptiActivityDisable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL));
+      enable_launch_callbacks(0);
+      cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);  // the kernels still buffered
+      g_recording.store(false);
+      // Tell the agent's timeline that every request is over as far as we
+      // know: nothing says when the threads leave their spans from here on.
+      if (g_timeline_on.load(std::memory_order_relaxed)) {
+        ThreadRing *r = t_ring;
+        if (r || (r = new_ring())) ring_push(r, wire::kEventIdle, kRootPath, monotonic_ns(), 0, nullptr);
+      }
+    }
+  }
+  if (!on) {  // what was counted until now
+    send_span_parents();
+    send_nvtx_times();
+    send_span_ranges();
+  }
+  log("%s", on ? "recording" : "idle (not recording)");
 }
 
 // ---------------------------------------------------------------------------
 // Background thread (flush + reconnect), exit and fork handling
 
 void *flush_thread_main(void *) {
+  int since_flush = 0;
   while (!g->disabled.load(std::memory_order_relaxed)) {
+    bool want;
     {
       std::lock_guard<std::mutex> lock(g->out_mu);
-      connect_locked();
+      if (since_flush == 0) connect_locked();
+      want = read_control_locked();
     }
-    flush_activity(0);
-    send_span_parents();
-    send_nvtx_times();
-    send_span_ranges();
-    timespec ts{kFlushIntervalMs / 1000, (kFlushIntervalMs % 1000) * 1000000L};
+    set_recording(want);
+    if (since_flush == 0 && recording()) {
+      flush_activity(0);
+      send_span_parents();
+      send_nvtx_times();
+      send_span_ranges();
+    }
+    // Control is read every kControlIntervalMs so a trigger takes effect
+    // quickly; the rest runs every kFlushIntervalMs.
+    since_flush = (since_flush + kControlIntervalMs) % kFlushIntervalMs;
+    timespec ts{0, kControlIntervalMs * 1000000L};
     nanosleep(&ts, nullptr);
   }
   return nullptr;
@@ -1598,6 +1751,9 @@ WARPSPAN_EXPORT void warpspan_set_span(const uint8_t *trace_id, const uint8_t *s
   }
   if (!s.valid()) s = SpanCtx{};
   if (s.w[2] != t_span.w[2] || s.w[0] != t_span.w[0] || s.w[1] != t_span.w[1]) {
+    // Idle too: a thread in a span has its ring before a recording starts,
+    // so its first launch then doesn't allocate one.
+    if (!t_ring && g_timeline_on.load(std::memory_order_relaxed)) new_ring();
     flush_thread_span_ranges();
     timeline_push(wire::kEventSpan, kRootPath, monotonic_ns(), 0, s.w);
   }
@@ -1712,6 +1868,9 @@ int on_python_context_switch(int event, void *) {
   }
   if (!s.valid()) s = SpanCtx{};
   if (s.w[2] != t_span.w[2] || s.w[0] != t_span.w[0] || s.w[1] != t_span.w[1]) {
+    // Idle too: a thread in a span has its ring before a recording starts,
+    // so its first launch then doesn't allocate one.
+    if (!t_ring && g_timeline_on.load(std::memory_order_relaxed)) new_ring();
     flush_thread_span_ranges();
     timeline_push(wire::kEventSpan, kRootPath, monotonic_ns(), 0, s.w);
   }
@@ -1764,8 +1923,9 @@ WARPSPAN_EXPORT int InitializeInjection(void) {
   }
   g->hello = build_hello();
 
-  CUpti_SubscriberHandle subscriber = nullptr;
-  if (!start_cupti(&subscriber)) {
+  // WARPSPAN_RECORD=triggered: idle until the agent asks for a recording.
+  if (const char *v = std::getenv("WARPSPAN_RECORD")) g_start_idle = std::strcmp(v, "triggered") == 0;
+  if (!start_cupti(!g_start_idle)) {
     log("CUPTI setup failed; profiling disabled for pid %d", static_cast<int>(getpid()));
     g->disabled.store(true);
     g_collect_off.store(true);
@@ -1791,8 +1951,9 @@ WARPSPAN_EXPORT int InitializeInjection(void) {
   if (!start_flush_thread()) log("could not start background thread; kernels are sent only when buffers fill");
 
   g_ready.store(true, std::memory_order_release);
-  log("loaded (pid %d, agent socket %s)", static_cast<int>(getpid()),
-      g->socket_path.empty() ? "<none>" : g->socket_path.c_str());
+  log("loaded (pid %d, agent socket %s%s)", static_cast<int>(getpid()),
+      g->socket_path.empty() ? "<none>" : g->socket_path.c_str(),
+      g_start_idle ? "; idle until the agent asks for a recording" : "");
   return 1;
 }
 
@@ -1815,6 +1976,8 @@ WARPSPAN_EXPORT int InitializeInjectionNvtx2(NvtxGetExportTableFunc_t get_export
     g_quiet = env_true("WARPSPAN_QUIET");
     disabled = env_true("WARPSPAN_DISABLE");
     if (disabled) g_collect_off.store(true);
+    // NVTX can initialise before CUDA does: idle from the first range on.
+    if (const char *v = std::getenv("WARPSPAN_RECORD"); v && std::strcmp(v, "triggered") == 0 && !g) g_recording.store(false);
     if (!disabled) {
       edges_store();
       span_range_store();

@@ -59,6 +59,7 @@ type switchEv struct {
 	ts    uint64
 	trace [16]byte
 	span  [8]byte
+	idle  bool // not a switch: the library stopped recording at ts
 }
 
 type proc struct {
@@ -77,6 +78,9 @@ type proc struct {
 	cand       requestInterval // slowest request of the current trigger period
 	scanned    uint64          // requests ending before this were considered
 	dropped    uint64          // library-side drops (timeline events), lifetime
+	idleSince  uint64          // the library is idle (not recording) since then; 0: recording
+	lastAt     uint64          // a recording ended then and its last window isn't written yet
+	recorded   bool            // an event or kernel has arrived
 	closed     bool
 }
 
@@ -125,6 +129,7 @@ func (r *Recorder) AddKernels(id uint64, k *wire.Kernels) {
 		pr.kernels = append(pr.kernels, kernelEv{name: rec.Name, start: rec.StartNs, end: rec.EndNs,
 			device: rec.Device, ctx: rec.Context, str: rec.Stream, labels: rec.LabelKey,
 			launchTID: rec.LaunchTID, launchMono: rec.LaunchNs, span: rec.SpanID})
+		pr.recorded = true
 	}
 	r.cap(pr)
 }
@@ -152,7 +157,21 @@ func (r *Recorder) AddTimeline(id uint64, t *wire.Timeline) {
 			pr.ranges = append(pr.ranges, rangeEv{tid: e.TID, labels: e.LabelKey, start: e.StartNs, end: e.EndNs, span: e.SpanID})
 		case wire.EventSpan:
 			pr.switches = append(pr.switches, switchEv{tid: e.TID, ts: e.StartNs, trace: e.TraceID, span: e.SpanID})
+		case wire.EventIdle:
+			pr.switches = append(pr.switches, switchEv{ts: e.StartNs, idle: true})
+			if e.StartNs > pr.idleSince {
+				pr.idleSince, pr.lastAt = e.StartNs, e.StartNs
+			}
+			continue
+		case wire.EventRecord:
+			// A new recording: its first periodic window as for a new process.
+			if e.StartNs >= pr.idleSince {
+				pr.idleSince = 0
+				pr.nextPeriod = e.StartNs + uint64(r.opts.Window+r.opts.Lag)
+			}
+			continue
 		}
+		pr.recorded = true
 	}
 	r.cap(pr)
 }
@@ -200,7 +219,14 @@ func (r *Recorder) Tick() []error {
 		}
 		for _, w := range r.due(pr) {
 			w.cut = w.start < pr.oldest
-			jobs = append(jobs, job{pr: pr, w: w, events: pr.copyRange(w.start, w.end, pr.offset)})
+			ev := pr.copyRange(w.start, w.end, pr.offset)
+			if len(ev.kernels)+len(ev.ranges) == 0 {
+				continue // nothing ran, or the library was idle (not recording): no window
+			}
+			if w.reason == "periodic" {
+				pr.periodDone = true
+			}
+			jobs = append(jobs, job{pr: pr, w: w, events: ev})
 		}
 		pr.trim(pr.latest - min(pr.latest, uint64(r.opts.Buffer)))
 		if pr.closed {
@@ -235,10 +261,17 @@ func (r *Recorder) due(pr *proc) []window {
 		ready = pr.latest
 	}
 	win := uint64(r.opts.Window)
-	if r.opts.Every > 0 && ready >= pr.nextPeriod {
+	if r.opts.Every > 0 && pr.lastAt != 0 && ready >= pr.lastAt {
+		// The end of a recording, however short it was.
+		out = append(out, window{start: pr.lastAt - min(pr.lastAt, win), end: pr.lastAt, offset: pr.offset, reason: "periodic"})
+		pr.lastAt = 0
+	}
+	if r.opts.Every > 0 && ready >= pr.nextPeriod && pr.idleSince != 0 && ready-min(ready, win) >= pr.idleSince {
+		pr.nextPeriod = ready + uint64(r.opts.Every) // nothing was recorded in it: no window
+	} else if r.opts.Every > 0 && ready >= pr.nextPeriod {
 		out = append(out, window{start: ready - min(ready, win), end: ready, offset: pr.offset, reason: "periodic"})
-		pr.nextPeriod, pr.periodDone = ready+uint64(r.opts.Every), true
-	} else if r.opts.Every > 0 && pr.closed && !pr.periodDone {
+		pr.nextPeriod = ready + uint64(r.opts.Every)
+	} else if r.opts.Every > 0 && pr.closed && !pr.periodDone && pr.recorded {
 		// A process that ran less than a window: its last second.
 		out = append(out, window{start: max(pr.first, pr.latest-min(pr.latest, win)), end: pr.latest, offset: pr.offset,
 			reason: "periodic"})
@@ -282,9 +315,31 @@ func requestIntervals(sw []switchEv) []requestInterval {
 	sorted := append([]switchEv(nil), sw...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].ts < sorted[j].ts })
 	cur := map[uint32][16]byte{} // trace each thread is in
+	var out []requestInterval
 	all := map[[16]byte]*requestInterval{}
 	open := map[[16]byte]int{} // threads in the trace
 	for _, s := range sorted {
+		if s.idle { // recording stopped: every request is over as far as we know
+			for tid, tr := range cur {
+				if q := all[tr]; q != nil {
+					q.end = max(q.end, s.ts)
+					if open[tr]--; open[tr] == 0 {
+						q.ended = true
+					}
+				}
+				delete(cur, tid)
+			}
+			// The same trace seen in a later recording is a new interval, not
+			// one that spans the time nothing was recorded.
+			for tr, q := range all {
+				if q.end > q.start {
+					out = append(out, *q)
+				}
+				delete(all, tr)
+				delete(open, tr)
+			}
+			continue
+		}
 		if prev, ok := cur[s.tid]; ok && prev != s.trace {
 			if q := all[prev]; q != nil {
 				q.end = max(q.end, s.ts)
@@ -313,7 +368,6 @@ func requestIntervals(sw []switchEv) []requestInterval {
 	if len(sorted) > 0 {
 		last = sorted[len(sorted)-1].ts
 	}
-	out := make([]requestInterval, 0, len(all))
 	for _, q := range all {
 		if !q.ended {
 			q.end = max(q.end, last) // still running: as far as we know

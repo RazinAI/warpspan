@@ -19,7 +19,7 @@ Every message starts with 16 bytes:
 | --- | --- | --- |
 | 0 | u32 | magic `0x4E505357` (`"WSPN"`) |
 | 4 | u16 | version, `3` (the agent also accepts `1` and `2`, from older libraries) |
-| 6 | u16 | type: `1` Hello, `2` Kernels, `3` NvtxTimes, `4` SpanParents, `5` SpanNvtxTimes, `6` Timeline |
+| 6 | u16 | type: `1` Hello, `2` Kernels, `3` NvtxTimes, `4` SpanParents, `5` SpanNvtxTimes, `6` Timeline, `7` Control (agent → library) |
 | 8 | u32 | payload length after the header |
 | 12 | u32 | pid of the sender, in its own pid namespace |
 
@@ -124,6 +124,20 @@ Kind 1 is an NVTX range from `start_ns` to `end_ns` (`CLOCK_MONOTONIC`) on
 thread `tid`, with the span current when it was pushed. Kind 2 is a span
 change on thread `tid` at `start_ns` to `trace_id`/`span_id` (zero: no span);
 its `path_index` is `0xFFFFFFFF`.
+Kind 3 says the library stopped recording at `start_ns` (see Control): requests
+still open then are over as far as the timeline knows. Kind 4 says it started
+recording again at `start_ns`.
+
+## Control (type 7, agent → library)
+
+The only message the agent sends. Payload: `u32 flags`; bit 0 set means
+record, clear means stay idle (launch hooks and CUPTI's kernel records off,
+NVTX ranges only keep their stack). The agent sends one after a library's
+Hello and whenever the answer changes. A library that reads it says so with
+the Hello key `warpspan.control`; older libraries never read the socket and
+record all the time. Until the first Control on a connection, and whenever no
+agent is connected, the library records unless it was started with
+`WARPSPAN_RECORD=triggered`. It reads the socket every 100 ms.
 
 ## Trust
 

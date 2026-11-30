@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -318,7 +319,9 @@ func TestRecorderWindows(t *testing.T) {
 		t.Fatal(errs)
 	}
 	// Later: the trigger period (5 s) and the first periodic window are due.
-	r.AddTimeline(1, &wire.Timeline{MonoNs: 12000 * ms, GPUClockNs: 12000 * ms})
+	r.AddTimeline(1, &wire.Timeline{MonoNs: 12000 * ms, GPUClockNs: 12000 * ms, Events: []wire.TimelineEvent{
+		{TID: 1, Kind: wire.EventRange, Labels: []string{"work"}, LabelKey: "work", StartNs: 10950 * ms, EndNs: 10980 * ms},
+	}})
 	if errs := r.Tick(); len(errs) > 0 {
 		t.Fatal(errs)
 	}
@@ -462,5 +465,80 @@ func TestWindowValidation(t *testing.T) {
 	}
 	if (&Store{}).Path(".pftrace.gz") != "" {
 		t.Error("empty file name accepted")
+	}
+}
+
+// A library that goes idle (triggered recording) ends its open requests, and
+// no window is written for the time nothing was recorded.
+func TestRecorderIdle(t *testing.T) {
+	ms := uint64(time.Millisecond)
+	got := requestIntervals([]switchEv{
+		{tid: 1, ts: 1000 * ms, trace: tid16(1), span: sid(1)},
+		{ts: 1200 * ms, idle: true},
+		{tid: 1, ts: 9000 * ms, trace: tid16(1), span: sid(1)}, // recording again, still in the span
+		{tid: 1, ts: 9100 * ms},
+	})
+	// The same trace in a later recording is a new interval: none spans the
+	// time nothing was recorded.
+	sort.Slice(got, func(i, j int) bool { return got[i].start < got[j].start })
+	if len(got) != 2 || got[0].start != 1000*ms || got[0].end != 1200*ms || got[1].start != 9000*ms || got[1].end != 9100*ms {
+		t.Fatalf("intervals: %+v", got)
+	}
+	got = requestIntervals([]switchEv{
+		{tid: 1, ts: 1000 * ms, trace: tid16(1), span: sid(1)},
+		{ts: 1200 * ms, idle: true},
+		{tid: 2, ts: 9000 * ms, trace: tid16(2), span: sid(2)},
+	})
+	for _, q := range got {
+		if q.trace == tid16(1) && (!q.ended || q.end != 1200*ms) {
+			t.Errorf("the request open when recording stopped should end there: %+v", q)
+		}
+	}
+
+	opts := DefaultOptions()
+	opts.Every, opts.Lag, opts.Window, opts.Triggers = 2*time.Second, time.Second, 100*time.Millisecond, false
+	r := New(opts, &Store{Dir: t.TempDir()})
+	r.Hello(1, &collect.Process{PID: 1, Resource: []collect.Attr{{Key: "service.name", Value: "svc"}}})
+	r.AddTimeline(1, &wire.Timeline{MonoNs: 1000 * ms, GPUClockNs: 1000 * ms, Events: []wire.TimelineEvent{
+		{TID: 1, Kind: wire.EventRange, Labels: []string{"work"}, LabelKey: "work", StartNs: 900 * ms, EndNs: 950 * ms},
+		{Kind: wire.EventIdle, StartNs: 1000 * ms},
+	}})
+	for at := uint64(2000); at <= 20000; at += 1000 { // idle: only clock samples
+		r.AddTimeline(1, &wire.Timeline{MonoNs: at * ms, GPUClockNs: at * ms})
+		if errs := r.Tick(); len(errs) > 0 {
+			t.Fatal(errs)
+		}
+	}
+	list, _ := r.store.List("svc", time.Unix(0, 0), time.Now().Add(time.Hour))
+	if len(list) != 1 || list[0].End.UnixMilli() != 1000 {
+		t.Fatalf("want only the window at the end of the recording, got %+v", list)
+	}
+	// A 3 s recording of kernels only (no NVTX, no spans), after a long idle
+	// time: a window at its start and one at its end.
+	kernels := func(from, to uint64) *wire.Kernels {
+		k := &wire.Kernels{}
+		for at := from; at < to; at += 10 {
+			k.Records = append(k.Records, wire.Kernel{Name: "k", StartNs: at * ms, EndNs: (at + 5) * ms})
+		}
+		return k
+	}
+	r.AddTimeline(1, &wire.Timeline{MonoNs: 131000 * ms, GPUClockNs: 131000 * ms, Events: []wire.TimelineEvent{
+		{Kind: wire.EventRecord, StartNs: 130500 * ms}}})
+	for at := uint64(131000); at <= 140000; at += 1000 {
+		var ev []wire.TimelineEvent
+		if at == 134000 {
+			ev = []wire.TimelineEvent{{Kind: wire.EventIdle, StartNs: 133500 * ms}}
+		}
+		if at <= 134000 {
+			r.AddKernels(1, kernels(at-1000, min(at, 133500)))
+		}
+		r.AddTimeline(1, &wire.Timeline{MonoNs: at * ms, GPUClockNs: at * ms, Events: ev})
+		if errs := r.Tick(); len(errs) > 0 {
+			t.Fatal(errs)
+		}
+	}
+	list, _ = r.store.List("svc", time.Unix(0, 0), time.Now().Add(time.Hour))
+	if len(list) != 3 {
+		t.Fatalf("want a window at the start and at the end of the second recording, got %+v", list)
 	}
 }

@@ -14,8 +14,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/RazinAI/warpspan/agent/collect"
+	"github.com/RazinAI/warpspan/agent/record"
 	"github.com/RazinAI/warpspan/agent/timeline"
 	"github.com/RazinAI/warpspan/agent/wire"
 )
@@ -57,7 +59,9 @@ type Server struct {
 	// SpanStages keeps spans' NVTX stage times (SpanNvtxTimes) for the
 	// per-span flame graph; off, they are ignored.
 	SpanStages bool
-	Log        *slog.Logger
+	// Record, if set, tells each library whether to record (Control messages).
+	Record *record.Controller
+	Log    *slog.Logger
 
 	nextID uint64 // only used by the accept loop
 	conns  atomic.Int64
@@ -105,6 +109,9 @@ func (s *Server) handle(ctx context.Context, id uint64, conn *net.UnixConn) {
 	warnedUnknown := false
 	defer func() {
 		s.Collector.Close(id)
+		if s.Record != nil {
+			s.Record.Detach(id)
+		}
 		if s.Timeline != nil {
 			s.Timeline.Close(id)
 		}
@@ -145,6 +152,21 @@ func (s *Server) handle(ctx context.Context, id uint64, conn *net.UnixConn) {
 				s.Timeline.Hello(id, proc)
 			}
 			log.Info("process connected", "pid", m.PID, "service.name", proc.Resource[0].Value)
+			if s.Record != nil {
+				controlled := false
+				for _, kv := range m.Attrs {
+					controlled = controlled || kv.Key == wire.HelloControlKey
+				}
+				if controlled {
+					s.Record.Attach(id, proc.Resource[0].Value, func(rec bool) error {
+						conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+						_, err := conn.Write(wire.EncodeControl(rec))
+						return err
+					})
+				} else if s.Record.Mode() == record.Triggered {
+					log.Warn("this process's capture library is too old to be switched; it records all the time", "pid", m.PID)
+				}
+			}
 		case *wire.Kernels:
 			if proc == nil {
 				log.Warn("kernels before hello; closing connection")

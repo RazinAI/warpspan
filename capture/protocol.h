@@ -21,7 +21,14 @@ enum MessageType : uint16_t {
   kSpanParents = 4,  // span -> parent span, from the bridges
   kSpanNvtxTimes = 5,  // NVTX range times per span
   kTimeline = 6,       // every NVTX range and span switch, for the timeline (version 3)
+  kControl = 7,        // agent -> library: record or stay idle
 };
+
+// Control payload (the only message the agent sends): u32 flags.
+constexpr size_t kControlSize = 4;
+constexpr uint32_t kControlRecord = 1;  // bit 0: record; clear: stay idle
+// A library that reads Control messages says so with this Hello key.
+constexpr char kHelloControlKey[] = "warpspan.control";
 
 // Every message (one SOCK_SEQPACKET datagram):
 //   u32 magic | u16 version | u16 type | u32 payload_len | u32 pid
@@ -84,7 +91,10 @@ constexpr size_t kSpanNvtxRecordSize = 44;
 //         span_id (zero: no span); path_index is kNoPath.
 constexpr size_t kTimelineFixedSize = 36;
 constexpr size_t kTimelineEventSize = 52;
-constexpr uint32_t kEventRange = 1, kEventSpan = 2;
+// kind 3: the library stopped recording at start_ns; requests still open
+//         then are over as far as the timeline knows.
+// kind 4: the library started recording again at start_ns.
+constexpr uint32_t kEventRange = 1, kEventSpan = 2, kEventIdle = 3, kEventRecord = 4;
 
 constexpr size_t kMaxStringLen = 2048;  // longer kernel names are truncated
 constexpr size_t kMaxLabelLen = 256;    // longer NVTX messages are truncated

@@ -1,0 +1,81 @@
+---
+title: Recording on demand
+description: Keep Warpspan loaded but idle, and record only when an alert or a person asks for it.
+---
+
+By default Warpspan records all the time. Recording has a cost on the CPU thread that launches GPU work, so you can instead keep it **idle** and start a recording only when something is wrong: when an alert fires, or by hand.
+
+## What it costs
+
+The cost is paid on the CPU each time the app launches a kernel. It is CUPTI's and ours together.
+
+Measured on one machine (RTX 3070 laptop GPU, CUDA 13, PyTorch) with a loop that does nothing but launch tiny kernels, about 170,000 a second. This is the worst case: the app is limited only by how fast it can launch.
+
+| | Launches per second |
+| --- | --- |
+| No Warpspan | 172,000–176,000 |
+| Warpspan loaded, idle, before its first recording | 171,000–179,000 |
+| Warpspan recording | 88,000–103,000 |
+| Idle again, after a recording | 136,000–152,000 |
+
+So recording added about 5 µs to each launch. Idle added nothing we could measure until the first recording. After a recording, about a fifth of the cost stayed (around 1 µs a launch): CUPTI keeps some of its bookkeeping once kernel records have been on, until the process restarts. Detaching CUPTI completely between recordings would remove that; Warpspan doesn't do it yet.
+
+What that means for an app depends on how much of its time is launching. A pipeline whose GPU is the limit (large kernels, large batches) hides most of it: the TensorRT video pipeline we test with (8 streams, about 47,000 kernels and NVTX ranges a second) ran at the same speed with recording on. An app that launches many small kernels from one busy thread (small models, batch size 1, PyTorch eager mode) pays more. Measure your own app both ways before you decide.
+
+## Turn it on
+
+Set **`triggered`** in two places:
+
+- On the agent: `--record=triggered` (or `WARPSPAN_RECORD=triggered`; in the Helm chart, `record: triggered`).
+- On the GPU processes: `WARPSPAN_RECORD=triggered`, so the library starts idle. Without it, a process records from its start until the agent tells it to stop (about a second), and whenever no agent is running.
+
+The agent decides: a library does what the agent it is connected to says, whichever way it was started.
+
+When upgrading, update the agents first. A library started with `WARPSPAN_RECORD=triggered` under an agent older than this feature never records, because that agent never asks it to.
+
+## Start a recording
+
+A recording runs for a set time and then stops by itself. Starting one that is already running extends it. The longest is one hour.
+
+**By hand:**
+
+```sh
+warpspan record --url http://warpspan-gateway:9099 --for 5m --service my-service
+warpspan record --url http://warpspan-gateway:9099 --status
+warpspan record --url http://warpspan-gateway:9099 --stop --service my-service
+```
+
+Without `--service`, every service records. With a gateway token, add `--token` (the upload token).
+
+**From an alert:** point a webhook at the gateway.
+
+```
+POST http://warpspan-gateway:9099/api/record?for=5m
+Authorization: Bearer <upload token>
+```
+
+The body can be what Grafana Alerting or Alertmanager send. A recording starts for the `service_name` label (or `service`) of each alert that is firing; nothing happens when the alert resolves, the recording just runs out. Add `&service=my-service` to name the service yourself. An alert with neither records every service.
+
+An alert that keeps firing is sent again only at the notification policy's **repeat interval** (4 hours by default in Grafana), so choose `for` and that interval together: a service slow for an hour gets one 5-minute recording unless the alert is repeated more often.
+
+In Grafana: **Alerting → Contact points → New**, type **Webhook**, the URL above, and under **Optional settings** the authorization header (scheme `Bearer`, the gateway's upload token as credentials). Then use that contact point in the notification policy of the alert, for example one on request latency from your traces.
+
+On one machine without a gateway, the same API is on the agent's `--timeline-listen` address (`http://127.0.0.1:9099`), with no token. If that address isn't a loopback one, starting a recording there needs `--timeline-push-token` as the bearer token.
+
+## How it works
+
+- Idle, the library is loaded and connected, but its kernel launch hooks and CUPTI's kernel records are off. NVTX ranges and the current span are still tracked (a label lookup and a clock read each), so a recording can start in the middle of a request. Its two background threads keep running (they check for the agent's message and send one small clock message a second).
+- Each agent asks the gateway every 2 seconds which recordings are running, and tells its processes. A library checks for that every 100 ms. So a recording starts within about 2 seconds of the trigger.
+- Starting one needs the gateway's **upload token**, not the read token: Grafana adds the read token to requests from anyone who can query the data source.
+
+## What you give up
+
+- **Idle isn't free after the first recording.** See the numbers above: in the worst case a process stays about 15% slower at launching until it restarts.
+
+- **Nothing is recorded between triggers:** no profiles in Pyroscope, no timeline windows. Traces are unaffected; they come from OpenTelemetry.
+- **The request that fired the alert isn't recorded,** only what follows. This fits a service that stays slow, which is what an alert detects. It can't catch a single slow request; for that, record all the time.
+- A request already running when the recording starts is recorded from that moment: its kernels are linked to it, and its NVTX ranges count from the start of the recording. An NVTX range still open when a recording ends isn't counted in it.
+- Each recording gets a timeline window at its start and one at its end, besides the usual ones.
+- Parent spans that started before the recording don't get their children's GPU time added (the link is reported when a span starts).
+- Recordings are kept in the gateway's memory: after a gateway restart they are gone until the alert fires again.
+- A library older than this feature can't be switched; it records all the time and the agent logs a warning.

@@ -48,7 +48,24 @@ const (
 	TypeSpanParents   uint16 = 4
 	TypeSpanNvtxTimes uint16 = 5
 	TypeTimeline      uint16 = 6
+	TypeControl       uint16 = 7 // agent -> library
 )
+
+// HelloControlKey is in the Hello of a library that reads Control messages.
+const HelloControlKey = "warpspan.control"
+
+// EncodeControl is the one message the agent sends: record, or stay idle.
+func EncodeControl(record bool) []byte {
+	b := make([]byte, HeaderSize+4)
+	le.PutUint32(b[0:], Magic)
+	le.PutUint16(b[4:], Version)
+	le.PutUint16(b[6:], TypeControl)
+	le.PutUint32(b[8:], 4)
+	if record {
+		le.PutUint32(b[HeaderSize:], 1)
+	}
+	return b
+}
 
 // ErrUnknownType is returned for a message type this agent doesn't know, from
 // a newer capture library. The message can be skipped.
@@ -113,8 +130,10 @@ type NvtxTimes struct {
 
 // Timeline event kinds.
 const (
-	EventRange uint32 = 1 // an NVTX range on a thread
-	EventSpan  uint32 = 2 // the span current on a thread changed
+	EventRange  uint32 = 1 // an NVTX range on a thread
+	EventSpan   uint32 = 2 // the span current on a thread changed
+	EventIdle   uint32 = 3 // the library stopped recording at StartNs
+	EventRecord uint32 = 4 // the library started recording again at StartNs
 )
 
 // TimelineEvent is one NVTX range, or one span switch, on a thread.

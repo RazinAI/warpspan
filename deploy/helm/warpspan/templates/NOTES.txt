@@ -19,6 +19,9 @@ change your pods (a mutating webhook that would do it doesn't exist yet):
         - { name: WARPSPAN_SOCKET, value: {{ .Values.socketDir }}/warpspan.sock }
         - { name: PYTHONPATH, value: /warpspan/python }   # Python apps
         - { name: OTEL_SERVICE_NAME, value: your-service }
+{{- if eq .Values.record "triggered" }}
+        - { name: WARPSPAN_RECORD, value: triggered }   # idle until a recording is started
+{{- end }}
       volumeMounts:
         - { name: warpspan, mountPath: /warpspan }
         - { name: warpspan-run, mountPath: {{ .Values.socketDir }}, readOnly: true }
@@ -40,4 +43,15 @@ then import deploy/grafana-dashboards/warpspan.json.
 {{- if not .Values.gateway.persistence.enabled }}
 Windows are kept in an emptyDir: they are lost when the gateway restarts (gateway.persistence.enabled).
 {{- end }}
+{{- end }}
+{{- if eq .Values.record "triggered" }}
+
+Recording is triggered: GPU processes stay idle until a recording is started, e.g.
+  curl -X POST{{ if .Values.gateway.uploadToken }} -H "Authorization: Bearer <uploadToken>"{{ end }} \
+    "http://{{ printf "%s-gateway" (include "warpspan.fullname" .) | trunc 63 | trimSuffix "-" }}.{{ .Release.Namespace }}:9099/api/record?for=5m&service=your-service"
+The same URL works as a Grafana Alerting or Alertmanager webhook.
+{{- if not (and .Values.timeline.enabled .Values.gateway.enabled) }}
+WARNING: triggered recording needs timeline.enabled and gateway.enabled: the gateway is where recordings are started.
+{{- end }}
+Docs: https://warpspan.docs.razin.ai/docs/recording
 {{- end }}
