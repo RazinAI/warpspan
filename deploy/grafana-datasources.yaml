@@ -19,6 +19,16 @@ datasources:
         tags:
           - key: service.name
             value: service_name
+    # "GPU timeline" link on every span in the trace view: opens the Warpspan
+    # dashboard at that request, marked in the timeline.
+    correlations:
+      - label: GPU timeline
+        description: What the GPU process was doing during this span
+        type: external
+        config:
+          field: traceID
+          target:
+            url: "/d/warpspan/warpspan?var-service=$${serviceName}&var-trace=$${traceID}&var-at=$${startTime}&var-dur=$${duration}"
 
   # Timeline windows, from the Warpspan gateway (agents upload to it).
   - name: Warpspan

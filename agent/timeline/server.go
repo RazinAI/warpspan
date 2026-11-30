@@ -163,8 +163,35 @@ window.addEventListener('message', async e => {
   const m = e.data && e.data.warpspan;
   if (!m || !(m.buffer instanceof ArrayBuffer)) return;
   await start(m.dark !== false);
+  const prev = ui.contentWindow.app && ui.contentWindow.app.trace;
   ui.contentWindow.postMessage({perfetto: {buffer: m.buffer, title: String(m.title || ''), keepApiOpen: true}}, window.origin, [m.buffer]);
+  const f = m.focus;
+  if (f && isFinite(f.startMs) && isFinite(f.durMs)) focus(f, prev, ++focusSeq);
 });
+// Marks a time span (a request the user came from) in the loaded trace and
+// zooms to it. Perfetto is same-origin, so its app object is reachable.
+let focusSeq = 0;
+async function focus(f, prev, seq) {
+  let t = null;
+  for (let i = 0; i < 300 && !t; i++) { // the trace takes a moment to load
+    await new Promise(r => setTimeout(r, 100));
+    if (seq !== focusSeq) return; // another window was opened meanwhile
+    const cur = ui.contentWindow.app && ui.contentWindow.app.trace;
+    if (cur && cur !== prev && cur.traceInfo) t = cur;
+  }
+  if (!t) return;
+  await new Promise(r => setTimeout(r, 300));
+  try {
+    const info = t.traceInfo;
+    let s = BigInt(Math.round(f.startMs * 1e6)) + info.unixOffset;
+    let e = s + BigInt(Math.max(1, Math.round(f.durMs * 1e6)));
+    if (s < info.start) s = info.start;
+    if (e > info.end) e = info.end;
+    if (e <= s) return;
+    t.notes.addSpanNote({start: s, end: e, text: String(f.label || '').slice(0, 80), color: '#ff9830'});
+    t.timeline.panSpanIntoView(s, e, {align: 'zoom', margin: 0.15});
+  } catch (err) { console.warn('warpspan: could not mark the request', err); }
+}
 </script></body></html>`
 
 // MaxUpload bounds one uploaded window.

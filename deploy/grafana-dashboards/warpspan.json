@@ -31,6 +31,39 @@
         "refresh": 2,
         "current": {},
         "sort": 1
+      },
+      {
+        "name": "trace",
+        "type": "textbox",
+        "hide": 2,
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "description": "Trace to mark in the timeline (set by the link from a trace)"
+      },
+      {
+        "name": "at",
+        "type": "textbox",
+        "hide": 2,
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "description": "Request start, Unix ms"
+      },
+      {
+        "name": "dur",
+        "type": "textbox",
+        "hide": 2,
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "description": "Request duration, ms"
       }
     ]
   },
@@ -57,7 +90,9 @@
             "type": "razinai-warpspan-datasource",
             "uid": "warpspan"
           },
-          "service": "$service"
+          "service": "$service",
+          "at": "$at",
+          "dur": "$dur"
         }
       ],
       "options": {}

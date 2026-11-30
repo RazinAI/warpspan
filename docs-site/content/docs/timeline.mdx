@@ -32,6 +32,14 @@ In Grafana, open **Dashboards → Warpspan → Warpspan** and pick a service. Th
 
 The viewer is [Perfetto](https://perfetto.dev), the open-source trace viewer Nsight-style tools use, inside a Grafana panel.
 
+## From a trace
+
+Every span in Grafana's trace view (**Explore → Tempo**, or a trace opened from a dashboard) has a **GPU timeline** button. It opens the Warpspan dashboard on the window that holds that request, zoomed to it, with the span's time marked in orange across the rows.
+
+A window exists for the slowest request of every 5 seconds and for one second of every minute, so most requests have none. The panel then says so and shows the nearest window, which is what the process was doing around that time, not the request itself.
+
+The mark covers the span's time on every row. On a process serving several requests at once, the bars under it belong to all of them.
+
 ## Windows
 
 Keeping every event is too much: a TensorRT pipeline with 8 video streams makes about 47,000 a second. The agent keeps the last 10 seconds of each process in memory and saves windows of it:
@@ -67,6 +75,17 @@ The library records the events unless `WARPSPAN_TIMELINE=0`. Label rows need `NV
   1. Copy the two plugin folders into Grafana's plugins directory and allow them as above.
   2. Add a **Warpspan** data source with URL `http://<release>-warpspan-gateway.<namespace>:9099`, and as **Viewer URL** an address your browsers reach the gateway at: an ingress for `/embed` and `/perfetto` (`gateway.ingress`), or `http://localhost:9099` with `kubectl port-forward svc/<release>-warpspan-gateway 9099:9099`.
   3. Import `deploy/grafana-dashboards/warpspan.json`.
+  4. For the **GPU timeline** button on spans, add a correlation to your Tempo data source (**Administration → Plugins and data → Correlations**, or in provisioning as below): type **External**, results field `traceID`, and this URL.
+     ```yaml
+     correlations:
+       - label: GPU timeline
+         type: external
+         config:
+           field: traceID
+           target:
+             url: "/d/warpspan/warpspan?var-service=$${serviceName}&var-trace=$${traceID}&var-at=$${startTime}&var-dur=$${duration}"
+     ```
+     In a provisioning file each `$` is doubled as shown, because Grafana otherwise reads `${…}` as an environment variable. In the Correlations page, write a single `$`.
 
   Set `gateway.uploadToken` and `gateway.readToken`, two different values: agents then need the first to upload, and listing or fetching windows needs the second, which you add to the data source as a custom header `Authorization: Bearer <readToken>`. Set `gateway.frameOrigins` to your Grafana's origin, so only it can embed the viewer. The viewer itself holds no data.
 

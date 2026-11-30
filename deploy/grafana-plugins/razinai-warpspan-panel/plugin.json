@@ -6,8 +6,8 @@
     "description": "Every NVTX range and GPU kernel over time (an embedded Perfetto viewer), from the Warpspan data source",
     "author": { "name": "RazinAI" },
     "keywords": ["gpu", "cuda", "timeline", "nvtx", "perfetto"],
-    "version": "0.1.0",
-    "updated": "2026-11-29"
+    "version": "0.2.0",
+    "updated": "2026-11-30"
   },
   "dependencies": { "grafanaDependency": ">=11.0.0", "plugins": [] }
 }

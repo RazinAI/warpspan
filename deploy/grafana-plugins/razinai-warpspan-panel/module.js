@@ -65,10 +65,47 @@ define(['@grafana/data', '@grafana/runtime', 'react'], function (data, runtime, 
     var origin = null;
     try { if (viewer) origin = new URL(viewer).origin; } catch (e) {}
 
+    // Arriving from a trace (dashboard variables trace, at, dur): open the
+    // window kept for that request, or the one covering its time, and mark
+    // the request in it.
+    function v(name) {
+      var x = props.replaceVariables('${' + name + '}');
+      return x && x.indexOf('$') < 0 ? x : '';
+    }
+    var trace = v('trace'), at = parseFloat(v('at')), dur = parseFloat(v('dur'));
+    // Trace IDs can arrive without their leading zeros; windows carry all 32 digits.
+    trace = /^[0-9a-f]{1,32}$/i.test(trace) ? ('0'.repeat(32) + trace.toLowerCase()).slice(-32) : '';
+    if (!isFinite(at) || at <= 0) at = NaN;
+    if (!isFinite(dur) || dur < 0) dur = 0;
+    var target = null, exact = false;
+    if (!isNaN(at) && wins.length) {
+      target = wins.find(function (w) { return trace && w.trace === trace; });
+      if (!target) {
+        var covering = wins.filter(function (w) { return w.start <= at + dur && w.end >= at; });
+        covering.sort(function (a, b) { return (a.end - a.start) - (b.end - b.start); });
+        target = covering[0];
+      }
+      exact = !!target;
+      if (!target) target = wins.slice().sort(function (a, b) {
+        return Math.abs(a.start - at) - Math.abs(b.start - at);
+      })[0];
+    }
+    var arrival = isNaN(at) ? '' : trace + '/' + at;
+    var applied = React.useRef('');
+    React.useEffect(function () {
+      if (!arrival) { applied.current = ''; return; }
+      if (target && applied.current !== arrival) { applied.current = arrival; setPicked(target.file); }
+    }, [arrival, target && target.file]);
+
     // Keep the shown window while it's still in the list; pick the slowest
     // request (or the newest window) only when there's nothing to keep.
     var current = wins.find(function (w) { return w.file === picked; });
+    if (target && applied.current !== arrival) current = target;
     if (!current && wins.length) current = wins.find(function (w) { return w.reason === 'slowest'; }) || wins[0];
+    var focus = null;
+    if (current && !isNaN(at) && current.start <= at + dur && current.end >= at)
+      focus = { startMs: at, durMs: dur, label: 'request ' + trace.slice(0, 8) };
+    var focusKey = focus ? arrival : '';
     var file = current && current.file;
     React.useEffect(function () { if (file && file !== picked) setPicked(file); }, [file]);
 
@@ -116,13 +153,13 @@ define(['@grafana/data', '@grafana/runtime', 'react'], function (data, runtime, 
       }).then(function (buf) {
         return viewerReady().then(function () {
           if (cancelled) return;
-          iframe.current.contentWindow.postMessage({ warpspan: { buffer: buf, title: file, dark: dark } }, origin, [buf]);
+          iframe.current.contentWindow.postMessage({ warpspan: { buffer: buf, title: file, dark: dark, focus: focus } }, origin, [buf]);
         });
       }).catch(function (e) {
         if (!cancelled) setError('Cannot show ' + file + ': ' + ((e && (e.message || e.statusText)) || e));
       });
       return function () { cancelled = true; };
-    }, [base, origin, file]);
+    }, [base, origin, file, focusKey]);
 
     var note = null;
     if (ds.wrong) note = 'This panel needs the Warpspan data source (with a Viewer URL) as its query.';
@@ -143,7 +180,22 @@ define(['@grafana/data', '@grafana/runtime', 'react'], function (data, runtime, 
       }).concat(all.length > MAX_BUTTONS ? [h('span', { key: 'more', style: { opacity: 0.7 } },
         '+' + (all.length - MAX_BUTTONS) + ' older: narrow the time range')] : []));
     var showFrame = !!(origin && !note);
+    var from = null;
+    if (arrival) {
+      var what = 'Request ' + (trace ? trace.slice(0, 8) + '… ' : '') + 'at ' + new Date(at).toLocaleTimeString([], { hour12: false }) + ': ';
+      if (!wins.length) what += 'no window was kept around it.';
+      else if (focus) what += 'marked in orange in the timeline below.';
+      else if (exact) what += 'pick its window to see it marked.';
+      else what += 'no window was kept for this moment (windows are kept every minute and around the slowest request); showing the nearest one.';
+      from = h('div', { style: { padding: '2px 4px 6px', fontSize: 12, display: 'flex', gap: 8, alignItems: 'center' } },
+        h('span', { style: { color: focus ? '#ff9830' : 'inherit' } }, what),
+        h('button', {
+          style: { font: 'inherit', background: 'transparent', color: 'inherit', border: '1px solid rgba(128,128,128,.4)', borderRadius: 4, cursor: 'pointer' },
+          onClick: function () { runtime.locationService.partial({ 'var-trace': '', 'var-at': '', 'var-dur': '' }, true); },
+        }, 'Show the dashboard\u2019s time range'));
+    }
     return h('div', { style: { display: 'flex', flexDirection: 'column', width: props.width, height: props.height } },
+      from,
       wins.length ? bar : null,
       note || error ? h('div', { style: { padding: '8px 4px', color: error ? '#ff5f5f' : 'inherit' } }, note || error) : null,
       // Always mounted once there's a viewer, so the handshake isn't lost when

@@ -29,6 +29,16 @@ define(['@grafana/data', '@grafana/runtime', '@grafana/ui', 'react'], function (
     async query(options) {
       var self = this;
       var from = options.range.from.valueOf(), to = options.range.to.valueOf();
+      // Arriving from a trace (dashboard variables at and dur, in ms): the
+      // windows around that request, whatever the dashboard's time range.
+      // The dashboard's query names both variables (at, dur) so that Grafana
+      // asks again when they change.
+      var tpl = runtime.getTemplateSrv();
+      var at = parseFloat(tpl.replace('${at}', options.scopedVars)), dur = parseFloat(tpl.replace('${dur}', options.scopedVars));
+      if (isFinite(at) && at > 0) {
+        from = Math.floor(at) - 120000;
+        to = Math.ceil(at + (isFinite(dur) && dur > 0 ? dur : 0)) + 120000;
+      }
       var frames = await Promise.all(options.targets.filter(function (t) { return !t.hide; }).map(async function (t) {
         var service = runtime.getTemplateSrv().replace(t.service || '', options.scopedVars);
         var list = (await self.windows(service, from, to)) || [];
