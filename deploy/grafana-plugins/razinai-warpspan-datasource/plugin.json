@@ -7,8 +7,17 @@
     "description": "Timeline windows from the Warpspan gateway, for the Warpspan timeline panel",
     "author": { "name": "RazinAI" },
     "keywords": ["gpu", "cuda", "timeline", "nvtx", "perfetto"],
-    "version": "0.2.0",
-    "updated": "2026-11-30"
+    "version": "0.3.1",
+    "updated": "2026-12-01"
   },
+  "routes": [
+    { "path": "api/record", "method": "GET" },
+    {
+      "path": "api/record",
+      "method": "*",
+      "reqRole": "Editor",
+      "headers": [{ "name": "X-Warpspan-Token", "content": "{{ .SecureJsonData.recordToken }}" }]
+    }
+  ],
   "dependencies": { "grafanaDependency": ">=11.0.0", "plugins": [] }
 }

@@ -380,7 +380,10 @@ func runGateway(log *slog.Logger, args []string) int {
 		return subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+tok)) == 1
 	}
 	recordAllowed := func(w http.ResponseWriter, r *http.Request, write bool) bool {
-		ok := *token == "" || bearer(r, *token)
+		// X-Warpspan-Token: where Grafana's data source puts the upload token
+		// for its Record button; its Authorization header carries the read token.
+		ok := *token == "" || bearer(r, *token) ||
+			subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Warpspan-Token")), []byte(*token)) == 1
 		if !write {
 			ok = *readToken == "" || bearer(r, *readToken) || (*token != "" && bearer(r, *token))
 		}

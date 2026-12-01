@@ -26,6 +26,20 @@ define(['@grafana/data', '@grafana/runtime', '@grafana/ui', 'react'], function (
       return runtime.getBackendSrv().get(this.base + '/api/windows?' + q.toString());
     }
 
+    // The running recordings: { mode, active: [{ service, remaining_ms }] }.
+    recording() {
+      return runtime.getBackendSrv().get(this.base + '/api/record', undefined, undefined, { showErrorAlert: false });
+    }
+
+    // Starts (or extends) a recording of service ('' for every service). Goes
+    // through this plugin's api/record route: Grafana lets only Editors and
+    // Admins use it and adds the Recording token there.
+    record(service, minutes) {
+      var q = new URLSearchParams({ for: String(Math.round(minutes * 60)) });
+      if (service) q.set('service', service);
+      return runtime.getBackendSrv().post(this.base + '/api/record?' + q.toString(), undefined, { showErrorAlert: false });
+    }
+
     async query(options) {
       var self = this;
       var from = options.range.from.valueOf(), to = options.range.to.valueOf();
@@ -96,6 +110,7 @@ define(['@grafana/data', '@grafana/runtime', '@grafana/ui', 'react'], function (
 
   function ConfigEditor(props) {
     var o = props.options, j = o.jsonData || {};
+    var set = (o.secureJsonFields && o.secureJsonFields.recordToken) || false;
     return h('div', null,
       h(ui.DataSourceHttpSettings, {
         defaultUrl: 'http://warpspan-gateway:9099',
@@ -111,6 +126,22 @@ define(['@grafana/data', '@grafana/runtime', '@grafana/ui', 'react'], function (
         width: 40, value: j.viewerUrl || '', placeholder: 'http://localhost:9099',
         onChange: function (e) {
           props.onOptionsChange(Object.assign({}, o, { jsonData: Object.assign({}, j, { viewerUrl: e.currentTarget.value }) }));
+        },
+      })),
+      h('h3', { className: 'page-heading' }, 'Recording'),
+      h(ui.InlineField, {
+        label: 'Recording token', labelWidth: 20,
+        tooltip: 'The gateway\'s upload token, for the panel\'s Record button (agents with --record=triggered). Only Editors and Admins can use the button; the token stays in Grafana. Leave empty if the gateway has no tokens.',
+      }, h(ui.SecretInput, {
+        width: 40, isConfigured: set, value: (o.secureJsonData && o.secureJsonData.recordToken) || '',
+        onReset: function () {
+          props.onOptionsChange(Object.assign({}, o, {
+            secureJsonFields: Object.assign({}, o.secureJsonFields, { recordToken: false }),
+            secureJsonData: Object.assign({}, o.secureJsonData, { recordToken: '' }),
+          }));
+        },
+        onChange: function (e) {
+          props.onOptionsChange(Object.assign({}, o, { secureJsonData: Object.assign({}, o.secureJsonData, { recordToken: e.currentTarget.value }) }));
         },
       })));
   }

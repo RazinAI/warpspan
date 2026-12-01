@@ -165,8 +165,47 @@ func TestPollFollowsGateway(t *testing.T) {
 	defer cancel()
 	go Poll(ctx, c, srv.URL, "", 10*time.Millisecond, quiet())
 	waitFor(t, func() bool { c.mu.Lock(); defer c.mu.Unlock(); return a.last() == "record" })
+	if got := gw.Services(); len(got) != 1 || got[0] != "svc" {
+		t.Errorf("gateway lists %v, want the polling agent's service", got)
+	}
 	gw.Stop("svc")
 	waitFor(t, func() bool { c.mu.Lock(); defer c.mu.Unlock(); return a.last() == "idle" })
+}
+
+// A gateway from before agents reported their services answers 405 to PUT.
+func TestPollOldGateway(t *testing.T) {
+	gw := New(Triggered, quiet())
+	h := gw.Handler(func(http.ResponseWriter, *http.Request, bool) bool { return true })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	gw.Start("svc", time.Minute)
+	c := New(Triggered, quiet())
+	a := &lib{}
+	c.Attach(1, "svc", a.send)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go Poll(ctx, c, srv.URL, "", 10*time.Millisecond, quiet())
+	waitFor(t, func() bool { c.mu.Lock(); defer c.mu.Unlock(); return a.last() == "record" })
+}
+
+func TestSeenExpires(t *testing.T) {
+	c := New(Triggered, quiet())
+	now := time.Unix(1000, 0)
+	c.now = func() time.Time { return now }
+	c.Seen([]string{"a", "", "b"})
+	if got := c.Services(); len(got) != 2 {
+		t.Fatalf("got %v, want a and b", got)
+	}
+	now = now.Add(seenFor + time.Second)
+	if got := c.Services(); len(got) != 0 {
+		t.Errorf("got %v after %v, want none", got, seenFor)
+	}
 }
 
 func waitFor(t *testing.T, ok func() bool) {

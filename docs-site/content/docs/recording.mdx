@@ -47,6 +47,13 @@ warpspan record --url http://warpspan-gateway:9099 --stop --service my-service
 
 Without `--service`, every service records. With a gateway token, add `--token` (the upload token).
 
+**From Grafana:** the Timeline panel of the Warpspan dashboard has a **Record** button, with the service to record and the minutes (up to 60) next to it. While a recording runs, the panel shows the time left; **Record longer** extends it.
+
+- Only Editors and Admins see the button and can use it: Grafana checks the role before it passes the request on. Viewers see only which recordings are running.
+- The list has the services that are connected to an agent in `triggered` mode right now, so a service that has never recorded can be picked. The row is hidden when there are none, for example when the agents run with `--record=always`.
+- If the gateway has tokens, put its upload token in the Warpspan data source as **Recording token** (in a provisioning file: `secureJsonData.recordToken`). Grafana keeps it and adds it on its side; browsers never get it.
+- It needs plugins 0.3.1, and a gateway and agents at least as new as them.
+
 **From an alert:** point a webhook at the gateway.
 
 ```
@@ -65,8 +72,8 @@ On one machine without a gateway, the same API is on the agent's `--timeline-lis
 ## How it works
 
 - Idle, the library is loaded and connected, but its kernel launch hooks and CUPTI's kernel records are off. NVTX ranges and the current span are still tracked (a label lookup and a clock read each), so a recording can start in the middle of a request. Its two background threads keep running (they check for the agent's message and send one small clock message a second).
-- Each agent asks the gateway every 2 seconds which recordings are running, and tells its processes. A library checks for that every 100 ms. So a recording starts within about 2 seconds of the trigger.
-- Starting one needs the gateway's **upload token**, not the read token: Grafana adds the read token to requests from anyone who can query the data source.
+- Each agent asks the gateway every 2 seconds which recordings are running, and tells its processes. With the same request it says which services are connected to it, which is where the list next to the Record button comes from. A library checks for that every 100 ms. So a recording starts within about 2 seconds of the trigger.
+- Starting one needs the gateway's **upload token**, not the read token: Grafana adds the read token to requests from anyone who can query the data source. The Record button sends the upload token in its own header (`X-Warpspan-Token`), added by Grafana for Editors and Admins only.
 
 ## What you give up
 

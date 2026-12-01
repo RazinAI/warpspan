@@ -44,15 +44,111 @@ define(['@grafana/data', '@grafana/runtime', 'react'], function (data, runtime, 
       runtime.getDataSourceSrv().get(ref).then(function (inst) {
         if (!live) return;
         if (!inst || inst.type !== DS_TYPE || !inst.viewer || !inst.base) setDs({ wrong: true });
-        else setDs({ base: inst.base, viewer: inst.viewer });
+        else setDs({ base: inst.base, viewer: inst.viewer, inst: inst });
       }, function () { if (live) setDs({ wrong: true }); });
       return function () { live = false; };
     }, [key]);
     return ds;
   }
 
+  function mmss(ms) {
+    var s = Math.max(0, Math.ceil(ms / 1000));
+    return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2);
+  }
+
+  // The Record button, for agents running with --record=triggered: records
+  // one service (the dashboard's, unless another is picked) for the minutes
+  // typed in. Editors and Admins only (Grafana enforces that on the data
+  // source's route); everyone sees a running recording. Hidden while the
+  // gateway reports no service that follows recordings (agents in "always"
+  // mode, or an older gateway).
+  function RecordControl(p) {
+    var inst = p.inst;
+    var user = (runtime.config.bootData && runtime.config.bootData.user) || {};
+    var can = user.orgRole === 'Editor' || user.orgRole === 'Admin'; // what the route checks
+    var m = React.useState('5'), mins = m[0], setMins = m[1];
+    var u = React.useState(null), got = u[0], setGot = u[1]; // { st, at }: the gateway's answer and when
+    var c = React.useState(null), pick = c[0], setPick = c[1];
+    var e = React.useState(''), err = e[0], setErr = e[1];
+    var b = React.useState(false), busy = b[0], setBusy = b[1];
+    var t = React.useState(0), setTick = t[1];
+
+    function take(st) { setGot({ st: st || {}, at: Date.now() }); }
+    React.useEffect(function () {
+      if (!inst || !inst.recording) return;
+      var live = true;
+      var failed = 0; // one missed answer doesn't hide the row
+      function ask() {
+        inst.recording().then(function (st) { failed = 0; if (live) take(st); },
+          function () { if (live && ++failed >= 3) setGot(null); });
+      }
+      ask();
+      var id = setInterval(ask, 5000);
+      return function () { live = false; clearInterval(id); };
+    }, [inst]);
+
+    var services = (got && got.st.services) || [], active = (got && got.st.active) || [];
+    var picked = pick !== null && (pick === '' || services.indexOf(pick) >= 0); // not one that has gone
+    var service = picked ? pick : p.service && services.indexOf(p.service) >= 0 ? p.service : services.length ? services[0] : '';
+    var until = 0, running = [];
+    active.forEach(function (a) {
+      var end = got.at + a.remaining_ms;
+      if (end <= Date.now()) return;
+      running.push((a.service || 'every service') + ', ' + mmss(end - Date.now()) + ' left');
+      if (a.service === '' || a.service === service) until = Math.max(until, end);
+    });
+    var on = until > Date.now(), any = running.length > 0;
+    React.useEffect(function () {
+      if (!any) return;
+      var id = setInterval(function () { setTick(function (x) { return x + 1; }); }, 1000);
+      return function () { clearInterval(id); };
+    }, [any]);
+
+    if (!got || got.st.mode !== 'triggered' || (!services.length && !any)) return null;
+    var n = parseFloat(mins), ok = isFinite(n) && n >= 0.1 && n <= 60;
+    function start() {
+      setBusy(true); setErr('');
+      inst.record(service, n).then(take, function (x) {
+        var st = x && x.status, text = (x && x.data && x.data.message) || (x && x.statusText) || String(x);
+        setErr(st === 403 ? 'Only Editors and Admins can record.'
+          : st === 401 || /authentication/i.test(text) ? 'The gateway refused: set the Recording token in the Warpspan data source.'
+          : 'Could not start: ' + text);
+      }).then(function () { setBusy(false); });
+    }
+    var line = 'rgba(128,128,128,.4)';
+    var box = { font: 'inherit', fontSize: 12, background: 'transparent', color: 'inherit',
+                border: '1px solid ' + line, borderRadius: 4, padding: '2px 8px' };
+    var dark = runtime.config.theme2 ? runtime.config.theme2.isDark : true;
+    return h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', padding: '0 4px 6px', fontSize: 12 } },
+      can ? h('button', {
+        disabled: busy || !ok, onClick: start,
+        title: 'Records for the minutes on the right (up to 60), then stops by itself. Recording slows apps that launch many small kernels.',
+        style: Object.assign({}, box, { cursor: busy || !ok ? 'default' : 'pointer', opacity: busy || !ok ? 0.5 : 1 }),
+      }, on ? 'Record longer' : 'Record') : null,
+      can ? h('select', {
+        value: service, 'aria-label': 'Service to record',
+        onChange: function (ev) { setPick(ev.target.value); },
+        // Grafana's own styles stretch a select and hide its text; options need solid colours.
+        style: Object.assign({}, box, { background: dark ? '#181b1f' : '#fff', color: dark ? '#ccccdc' : '#24292e',
+                                        width: 'auto', flex: 'none', height: 'auto', lineHeight: 'normal', appearance: 'auto' }),
+      }, services.map(function (x) { return h('option', { key: x, value: x }, x); })
+        .concat([h('option', { key: '', value: '' }, 'every service')])) : null,
+      can ? h('span', null, 'for') : null,
+      can ? h('input', {
+        type: 'number', min: 1, max: 60, step: 'any', value: mins, 'aria-label': 'Minutes to record',
+        onChange: function (ev) { setMins(ev.target.value); },
+        style: Object.assign({}, box, { width: 56, borderColor: ok ? line : '#ff5f5f' }),
+      }) : null,
+      can ? h('span', null, 'min') : null,
+      any ? h('span', { style: { color: '#ff5f5f' } }, '● recording ' + running.join('; ')) : null,
+      err ? h('span', { style: { color: '#ff5f5f' } }, err) : null);
+  }
+
   function TimelinePanel(props) {
     var ds = useWarpspanSource(props);
+    var tgt = props.data.request && props.data.request.targets && props.data.request.targets[0];
+    var svc = tgt && tgt.service ? props.replaceVariables(tgt.service) : '';
+    if (svc.indexOf('$') >= 0) svc = '';
     var frame = props.data.series[0];
     var all = windowsOf(frame);
     var wins = all.slice(0, MAX_BUTTONS); // newest first
@@ -165,7 +261,7 @@ define(['@grafana/data', '@grafana/runtime', 'react'], function (data, runtime, 
     if (ds.wrong) note = 'This panel needs the Warpspan data source (with a Viewer URL) as its query.';
     else if (props.data.error) note = 'The Warpspan data source failed: ' + (props.data.error.message || 'unknown error');
     else if (base && !origin) note = 'The data source’s Viewer URL must be an http(s) URL.';
-    else if (base && !wins.length) note = 'No timeline windows in this time range. Windows are kept every minute and around the slowest request; widen the time range or wait a minute.';
+    else if (base && !wins.length) note = 'No timeline windows in this time range. Windows are kept every minute and around the slowest request while the app records; widen the time range or wait a minute.';
 
     var bar = h('div', { style: { display: 'flex', gap: 6, overflowX: 'auto', whiteSpace: 'nowrap', paddingBottom: 6 } },
       wins.map(function (w) {
@@ -196,6 +292,7 @@ define(['@grafana/data', '@grafana/runtime', 'react'], function (data, runtime, 
     }
     return h('div', { style: { display: 'flex', flexDirection: 'column', width: props.width, height: props.height } },
       from,
+      ds.inst ? h(RecordControl, { inst: ds.inst, service: svc }) : null,
       wins.length ? bar : null,
       note || error ? h('div', { style: { padding: '8px 4px', color: error ? '#ff5f5f' : 'inherit' } }, note || error) : null,
       // Always mounted once there's a viewer, so the handshake isn't lost when

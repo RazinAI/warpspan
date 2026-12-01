@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,9 +39,10 @@ func ParseMode(s string) (Mode, error) {
 }
 
 const (
-	DefaultFor = 5 * time.Minute // a recording with no "for"
-	MaxFor     = time.Hour       // longer ones are cut to this: a forgotten trigger ends
-	maxActive  = 1000            // services with a recording at once
+	DefaultFor = 5 * time.Minute  // a recording with no "for"
+	MaxFor     = time.Hour        // longer ones are cut to this: a forgotten trigger ends
+	maxActive  = 1000             // services with a recording at once
+	seenFor    = 15 * time.Second // how long a service an agent reported stays listed
 )
 
 // Active is one running recording. Service "" is every service.
@@ -65,13 +67,14 @@ type Controller struct {
 	mu     sync.Mutex
 	local  map[string]time.Time // service -> until, started here
 	remote map[string]time.Time // from the gateway
+	seen   map[string]time.Time // service -> when an agent last reported it connected
 	conns  map[uint64]*conn
 }
 
 // New returns a Controller in mode.
 func New(mode Mode, log *slog.Logger) *Controller {
 	return &Controller{mode: mode, log: log, now: time.Now, local: map[string]time.Time{},
-		remote: map[string]time.Time{}, conns: map[uint64]*conn{}}
+		remote: map[string]time.Time{}, seen: map[string]time.Time{}, conns: map[uint64]*conn{}}
 }
 
 // Mode returns the controller's mode.
@@ -143,6 +146,49 @@ func (c *Controller) Active() []Active {
 		out = append(out, Active{Service: s, RemainingMs: t.Sub(now).Milliseconds()})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Service < out[j].Service })
+	return out
+}
+
+// Seen notes that an agent has libraries of these services connected that
+// follow recordings (the agent says so each time it asks for them).
+func (c *Controller) Seen(services []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	for _, s := range services {
+		if _, ok := c.seen[s]; !ok && len(c.seen) >= maxActive {
+			continue
+		}
+		if s != "" && len(s) <= 256 && !strings.ContainsAny(s, "\x00\n\r") {
+			c.seen[s] = now
+		}
+	}
+}
+
+// Services returns the services that can be recorded now: those of the
+// libraries connected here, and those agents reported in the last seconds.
+func (c *Controller) Services() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	set := map[string]bool{}
+	for s, t := range c.seen {
+		if now.Sub(t) > seenFor {
+			delete(c.seen, s)
+		} else {
+			set[s] = true
+		}
+	}
+	for _, cn := range c.conns {
+		if cn.service != "" {
+			set[cn.service] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for s := range set {
+		out = append(out, s)
+	}
+	sort.Strings(out)
 	return out
 }
 
@@ -240,7 +286,10 @@ var serviceLabels = []string{"service_name", "service"}
 //
 //	POST   ?for=5m&service=x  start (or extend) a recording
 //	DELETE ?service=x         stop it
-//	GET                       the mode and the running recordings
+//	GET                       the mode, the running recordings and the
+//	                          services that can be recorded
+//	PUT    ?seen=x&seen=y     the same, from an agent that has those
+//	                          services connected
 //
 // A POST body may be a Grafana Alerting or Alertmanager webhook: a recording
 // starts for the service_name (or service) label of each firing alert, and
@@ -257,6 +306,8 @@ func (c *Controller) Handler(allowed func(w http.ResponseWriter, r *http.Request
 		q := r.URL.Query()
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
+		case http.MethodPut:
+			c.Seen(q["seen"])
 		case http.MethodDelete:
 			c.Stop(q.Get("service"))
 		case http.MethodPost:
@@ -311,9 +362,10 @@ func (c *Controller) Handler(allowed func(w http.ResponseWriter, r *http.Request
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(struct {
-			Mode   Mode     `json:"mode"`
-			Active []Active `json:"active"`
-		}{c.mode, c.Active()})
+			Mode     Mode     `json:"mode"`
+			Active   []Active `json:"active"`
+			Services []string `json:"services"`
+		}{c.mode, c.Active(), c.Services()})
 	})
 }
 
@@ -337,24 +389,36 @@ func parseFor(s string) (time.Duration, error) {
 
 // Poll keeps c's remote recordings equal to the gateway's, asking every
 // interval until ctx is done. While the gateway doesn't answer, the
-// recordings it last reported run out on their own.
+// recordings it last reported run out on their own. Each time, it tells the
+// gateway which services are connected here, for the gateway's list.
 func Poll(ctx context.Context, c *Controller, gateway, token string, interval time.Duration, log *slog.Logger) {
-	url := strings.TrimRight(gateway, "/") + "/api/record"
+	base := strings.TrimRight(gateway, "/") + "/api/record"
 	client := &http.Client{Timeout: 5 * time.Second}
-	failing := false
+	failing, skip := false, 0 // skip: polls left before reporting services again
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
-		active, err := fetch(ctx, client, url, token)
+		u, method := base, http.MethodGet
+		if skip > 0 {
+			skip--
+		}
+		if services := c.Services(); skip == 0 && len(services) > 0 {
+			u, method = base+"?"+url.Values{"seen": services[:min(len(services), 100)]}.Encode(), http.MethodPut
+		}
+		active, status, err := fetch(ctx, client, method, u, token)
+		if status == http.StatusMethodNotAllowed && method == http.MethodPut {
+			skip = 30 // an older gateway has no list to report to; try again later, it may be upgraded
+			active, _, err = fetch(ctx, client, http.MethodGet, base, token)
+		}
 		switch {
 		case err == nil:
 			c.SetRemote(active)
 			if failing {
-				log.Info("gateway answers again; recordings follow it", "url", url)
+				log.Info("gateway answers again; recordings follow it", "url", base)
 			}
 			failing = false
 		case ctx.Err() == nil && !failing:
-			log.Warn("cannot ask the gateway for recordings; retrying", "url", url, "err", err)
+			log.Warn("cannot ask the gateway for recordings; retrying", "url", base, "err", err)
 			failing = true
 		}
 		select {
@@ -365,27 +429,27 @@ func Poll(ctx context.Context, c *Controller, gateway, token string, interval ti
 	}
 }
 
-func fetch(ctx context.Context, client *http.Client, url, token string) ([]Active, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func fetch(ctx context.Context, client *http.Client, method, url, token string) ([]Active, int, error) {
+	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gateway answered %s", resp.Status)
+		return nil, resp.StatusCode, fmt.Errorf("gateway answered %s", resp.Status)
 	}
 	var out struct {
 		Active []Active `json:"active"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
-		return nil, err
+		return nil, resp.StatusCode, err
 	}
-	return out.Active, nil
+	return out.Active, resp.StatusCode, nil
 }
