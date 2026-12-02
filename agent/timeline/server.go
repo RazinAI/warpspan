@@ -1,12 +1,14 @@
 package timeline
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"html/template"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -78,7 +80,21 @@ func Handler(store *Store, uiDir string, opts HandlerOptions) http.Handler {
 		http.ServeContent(w, r, st.Name(), st.ModTime(), f)
 	})
 	if uiDir != "" {
-		mux.Handle("/perfetto/", http.StripPrefix("/perfetto/", http.FileServer(http.Dir(uiDir))))
+		files := http.StripPrefix("/perfetto/", http.FileServer(http.Dir(uiDir)))
+		mux.HandleFunc("/perfetto/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/perfetto/" && r.URL.Path != "/perfetto/index.html" {
+				files.ServeHTTP(w, r)
+				return
+			}
+			page, err := os.ReadFile(filepath.Join(uiDir, "index.html"))
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Write(bytes.Replace(page, []byte("<head>"), []byte("<head>"+quietResize), 1))
+		})
 		// The page Grafana's Warpspan panel frames: the viewer, with no data.
 		// The panel fetches windows through Grafana and posts them here.
 		mux.HandleFunc("/embed", func(w http.ResponseWriter, r *http.Request) {
@@ -129,6 +145,16 @@ func readAllowed(opts HandlerOptions, w http.ResponseWriter, r *http.Request) bo
 	http.Error(w, "bad read token", http.StatusUnauthorized)
 	return false
 }
+
+// quietResize goes first into the Perfetto UI's page. Browsers report
+// "ResizeObserver loop completed with undelivered notifications" as an error
+// when a resize handler resizes something again, which happens when the panel
+// around the viewer changes size; nothing is lost, the notification comes one
+// frame later. Perfetto shows every error as a crash dialog, so this one is
+// stopped before Perfetto's own handlers see it.
+const quietResize = `<script>window.addEventListener('error', function (e) {
+  if (/^ResizeObserver loop/.test(e.message || '')) { e.stopImmediatePropagation(); e.preventDefault(); }
+}, true);</script>`
 
 // embedPage is framed by the Warpspan panel in Grafana. The panel posts
 // {warpspan: {buffer, title, dark}}; the page hands the trace to the Perfetto
