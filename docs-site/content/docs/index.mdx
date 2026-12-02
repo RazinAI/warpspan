@@ -13,12 +13,13 @@ The main view is the [timeline](/docs/timeline): every NVTX range and GPU kernel
 
 Take a request handler with three child spans: `preprocess`, `forward` and `postprocess`. With Warpspan, clicking `forward` in the trace view shows the GPU time it launched. The slowest spans, or every span with `--span-profiles=full`, show each kernel, for example `ampere_sgemm` and the GELU kernel; others show their total and the group of similar spans they belong to ([Span profiles and cost](/docs/span-profiles)).
 
-Under the hood Pyroscope stores three profile types per process:
+Under the hood Pyroscope stores these profile types per process:
 
 | Profile type | What a sample's value is |
 | --- | --- |
 | `gpu:gpu_time:nanoseconds:gpu:nanoseconds` | GPU time of that kernel, summed over the interval |
 | `gpu:kernel_launches:count:gpu:nanoseconds` | how many times it ran |
+| `gpu:kernel_gpu_time:nanoseconds:gpu:nanoseconds` | GPU time per kernel, whatever launched it: each kernel once |
 | `gpu:span_gpu_time:nanoseconds:gpu:nanoseconds` | the per-span view, linked to spans, for **Profiles for this span** |
 | `nvtx:nvtx_time:nanoseconds:nvtx:nanoseconds` | time inside each [NVTX range](/docs/nvtx#time-in-each-range), on any thread (needs `NVTX_INJECTION64_PATH`) |
 | `nvtx:nvtx_ranges:count:nvtx:nanoseconds` | how many of those ranges ended |

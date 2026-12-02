@@ -1743,6 +1743,18 @@ void on_fork_child() {
 
 WARPSPAN_EXPORT uint32_t warpspan_abi_version(void) { return WARPSPAN_ABI_VERSION; }
 
+// Whether kernels launched now are recorded: 0 while the library is idle
+// (recording on demand) or switched off (WARPSPAN_DISABLE, CUPTI failed, a
+// forked child). Bridges mark only spans that start while it is 1.
+WARPSPAN_EXPORT int warpspan_recording(void) { return collecting() ? 1 : 0; }
+
+// Idle from the moment the library is loaded when started with
+// WARPSPAN_RECORD=triggered, so that spans opened before the first CUDA call
+// aren't marked as having a profile.
+__attribute__((constructor)) static void start_idle_if_triggered() {
+  if (const char *v = std::getenv("WARPSPAN_RECORD"); v && std::strcmp(v, "triggered") == 0) g_recording.store(false);
+}
+
 WARPSPAN_EXPORT void warpspan_set_span(const uint8_t *trace_id, const uint8_t *span_id) {
   SpanCtx s{};
   if (trace_id && span_id) {
@@ -1976,8 +1988,6 @@ WARPSPAN_EXPORT int InitializeInjectionNvtx2(NvtxGetExportTableFunc_t get_export
     g_quiet = env_true("WARPSPAN_QUIET");
     disabled = env_true("WARPSPAN_DISABLE");
     if (disabled) g_collect_off.store(true);
-    // NVTX can initialise before CUDA does: idle from the first range on.
-    if (const char *v = std::getenv("WARPSPAN_RECORD"); v && std::strcmp(v, "triggered") == 0 && !g) g_recording.store(false);
     if (!disabled) {
       edges_store();
       span_range_store();

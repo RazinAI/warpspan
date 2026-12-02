@@ -81,7 +81,7 @@ On one machine without a gateway, the same API is on the agent's `--timeline-lis
 - **Idle isn't free after the first recording.** See the numbers above: in the worst case a process stays about 15% slower at launching until it restarts.
 
 - **Nothing is recorded between triggers:** no profiles in Pyroscope, no timeline windows. Traces are unaffected; they come from OpenTelemetry.
-- **Traces from outside a recording have no profile.** Their spans still show **Profiles for this span**, which then opens an empty profile. The dashboard's **Slowest recorded requests** table lists only requests that were recorded.
+- **Traces from outside a recording have no profile,** and their spans don't offer one: the span bridges mark a span for **Profiles for this span** only when it starts during a recording. A span that was already running when the recording started is usually not marked either, though its kernels from then on are recorded. This needs the library and the bridge from the same release; with an older one of either, every span offers a profile and unrecorded ones open empty. The dashboard's **Slowest recorded requests** table lists only requests that were recorded.
 - **The request that fired the alert isn't recorded,** only what follows. This fits a service that stays slow, which is what an alert detects. It can't catch a single slow request; for that, record all the time.
 - A request already running when the recording starts is recorded from that moment: its kernels are linked to it, and its NVTX ranges count from the start of the recording. An NVTX range still open when a recording ends isn't counted in it.
 - Each recording gets a timeline window at its start and one at its end, besides the usual ones.

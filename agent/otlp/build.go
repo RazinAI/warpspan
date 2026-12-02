@@ -10,6 +10,9 @@
 //	profile "gpu_time"        sample type gpu_time/nanoseconds, period type gpu/nanoseconds
 //	profile "kernel_launches" sample type kernel_launches/count, same period type
 //	                          (both from ProcessSnapshot.Samples: the service view)
+//	profile "kernel_gpu_time" sample type kernel_gpu_time/nanoseconds: the same GPU time
+//	                          per kernel, whatever launched it: stack (leaf first)
+//	                          [kernel name, "cuda:<device>"]
 //	profile "span_gpu_time"   sample type span_gpu_time/nanoseconds, from SpanSamples:
 //	                          the per-span view agent/group builds, with sample links
 //	sample stack (leaf first): [kernel name, NVTX ranges innermost first..., "cuda:<device>"]
@@ -47,6 +50,11 @@ const (
 	PeriodType      = "gpu"
 	TimeSampleType  = "gpu_time"
 	CountSampleType = "kernel_launches"
+	// KernelTimeSampleType is the service view by kernel: each kernel once
+	// per device, whatever launched it. In gpu_time a kernel used by many
+	// layers is spread thin under each of them. Profile type ID
+	// gpu:kernel_gpu_time:nanoseconds:gpu:nanoseconds.
+	KernelTimeSampleType = "kernel_gpu_time"
 	// SpanTimeSampleType is the per-span view (agent/group): what Grafana's
 	// "Profiles for this span" should query. Profile type ID
 	// gpu:span_gpu_time:nanoseconds:gpu:nanoseconds.
@@ -153,6 +161,9 @@ func Build(s *collect.Snapshot, opts Options) *collectorpb.ExportProfilesService
 			{TimeSampleType, "nanoseconds", PeriodType, total},
 			{CountSampleType, "count", PeriodType, count},
 		}, false, start, duration)
+		if p := d.kernelProfile(ps.Samples, frames, start, duration); p != nil {
+			profiles = append(profiles, p)
+		}
 		profiles = append(profiles, d.profiles(ps.SpanSamples, frames, []valueType{
 			{SpanTimeSampleType, "nanoseconds", PeriodType, total},
 		}, false, start, duration)...)
@@ -253,6 +264,50 @@ func (d *dict) profiles(samples map[collect.Key]collect.Stat, frames map[string]
 		}
 	}
 	return out
+}
+
+// kernelProfile builds kernel_gpu_time from the service view: GPU time per
+// (device, kernel). It has at most as many samples as the service view it is
+// built from, usually far fewer, so it is not split: BuildRequests hands
+// Build at most MaxSamplesPerProfile service samples at a time.
+func (d *dict) kernelProfile(samples map[collect.Key]collect.Stat, frames map[string]string,
+	start, duration uint64) *profilespb.Profile {
+	type row struct {
+		device uint32
+		frame  string
+	}
+	agg := map[row]int64{}
+	for k, st := range samples {
+		if k.IsNvtx() {
+			continue
+		}
+		frame, ok := frames[k.Name]
+		if !ok {
+			frame = kernelFrame(k.Name)
+			frames[k.Name] = frame
+		}
+		agg[row{k.Device, frame}] += st.TotalNs
+	}
+	if len(agg) == 0 {
+		return nil
+	}
+	rows := make([]row, 0, len(agg))
+	for r := range agg {
+		rows = append(rows, r)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		if a.device != b.device {
+			return a.device < b.device
+		}
+		return a.frame < b.frame
+	})
+	p := d.newProfile(KernelTimeSampleType, "nanoseconds", PeriodType, start, duration)
+	for _, r := range rows {
+		stack := d.stack([]string{r.frame, fmt.Sprintf("cuda:%d", r.device)})
+		p.Samples = append(p.Samples, &profilespb.Sample{StackIndex: stack, Values: []int64{agg[r]}})
+	}
+	return p
 }
 
 func keyLess(a, b collect.Key) bool {

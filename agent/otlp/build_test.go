@@ -68,9 +68,13 @@ func TestBuildPyroscopeInvariants(t *testing.T) {
 		t.Fatalf("service.name missing: %v", rp.Resource.Attributes)
 	}
 	profiles := rp.ScopeProfiles[0].Profiles
-	if len(profiles) != 2 {
-		t.Fatalf("want 2 profiles, got %d", len(profiles))
+	if len(profiles) != 3 {
+		t.Fatalf("want 3 profiles, got %d", len(profiles))
 	}
+	if typ := str(profiles[2].SampleType.TypeStrindex); typ != KernelTimeSampleType {
+		t.Fatalf("last profile is %q, want the kernel view", typ)
+	}
+	profiles = profiles[:2]
 
 	wantTypes := []string{"gpu_time:nanoseconds:gpu:nanoseconds", "kernel_launches:count:gpu:nanoseconds"}
 	var sawLink bool
@@ -244,9 +248,10 @@ func TestBuildSplitsLargeProfiles(t *testing.T) {
 		Samples: samples,
 	}}}
 	profiles := Build(s, Options{}).ResourceProfiles[0].ScopeProfiles[0].Profiles
-	if len(profiles) != 6 {
-		t.Fatalf("want 3 profile pairs, got %d profiles", len(profiles))
+	if len(profiles) != 7 || len(profiles[6].Samples) != 1 {
+		t.Fatalf("want 3 profile pairs and a kernel view of one kernel, got %d profiles", len(profiles))
 	}
+	profiles = profiles[:6]
 	total := 0
 	for i, p := range profiles {
 		if len(p.Samples) > MaxSamplesPerProfile {
@@ -296,7 +301,7 @@ func TestBuildRequestsChunks(t *testing.T) {
 		}
 		times[key] = true
 		p := r.ResourceProfiles[0].ScopeProfiles[0].Profiles
-		if len(p) != 2 || len(p[0].Samples) > MaxSamplesPerProfile {
+		if len(p) != 3 || len(p[0].Samples) > MaxSamplesPerProfile {
 			t.Fatalf("request has %d profiles, %d samples", len(p), len(p[0].Samples))
 		}
 		total += len(p[0].Samples)
@@ -306,6 +311,52 @@ func TestBuildRequestsChunks(t *testing.T) {
 	}
 	if total != n+1 {
 		t.Fatalf("requests hold %d samples, want %d", total, n+1)
+	}
+}
+
+// The kernel view has each kernel once per device, whatever launched it.
+func TestBuildKernelProfile(t *testing.T) {
+	start := time.Unix(1700000000, 0)
+	key := func(name string, labels ...string) collect.Key {
+		return collect.Key{Name: name, Labels: strings.Join(labels, collect.LabelSep)}
+	}
+	s := &collect.Snapshot{Start: start, End: start.Add(time.Second), Processes: []collect.ProcessSnapshot{{
+		Process: &collect.Process{PID: 1, Resource: []collect.Attr{{Key: "service.name", Value: "a"}}},
+		Samples: map[collect.Key]collect.Stat{
+			key("gemm", "[spans 0123456789ab · typical]", "infer", "conv1"): {Count: 1, TotalNs: 10},
+			key("gemm", "[spans 0123456789ab · slow]", "infer", "conv1"):    {Count: 1, TotalNs: 5},
+			key("gemm", "infer", "conv2"):                                   {Count: 1, TotalNs: 3},
+			key("gemm", "[spans 0123456789ab · typical]"):                   {Count: 1, TotalNs: 2},
+			key("relu"): {Count: 1, TotalNs: 1},
+		},
+	}}}
+	req := Build(s, Options{})
+	d := req.Dictionary
+	var kp *profilespb.Profile
+	for _, p := range req.ResourceProfiles[0].ScopeProfiles[0].Profiles {
+		if d.StringTable[p.SampleType.TypeStrindex] == KernelTimeSampleType {
+			kp = p
+		}
+	}
+	if kp == nil {
+		t.Fatal("no kernel_gpu_time profile")
+	}
+	got := map[string]int64{}
+	for _, sm := range kp.Samples {
+		var frames []string
+		for _, li := range d.StackTable[sm.StackIndex].LocationIndices {
+			frames = append(frames, d.StringTable[d.FunctionTable[d.LocationTable[li].Lines[0].FunctionIndex].NameStrindex])
+		}
+		got[strings.Join(frames, " < ")] = sm.Values[0]
+	}
+	want := map[string]int64{"gemm < cuda:0": 20, "relu < cuda:0": 1}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("got %v, want %v", got, want)
+		}
 	}
 }
 

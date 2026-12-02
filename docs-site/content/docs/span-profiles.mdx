@@ -12,6 +12,7 @@ The agent exports two kinds of profile. In the service view every kernel counts 
 | Profile type | What it is | Use it for |
 | --- | --- | --- |
 | `gpu_time`, `kernel_launches` | The service view: every kernel, no span links. Kernels launched inside spans sit under their group, like `[spans 8ac31b · typical]`. | The service's flame graph, comparing typical and slow groups |
+| `kernel_gpu_time` | The service view per kernel: each kernel once, whatever layer or span launched it | Which kernels cost the most (in `gpu_time` a kernel used by many layers is split under each) |
 | `span_gpu_time` | The per-span view, linked to each span | Grafana's **Profiles for this span** |
 
 Point Tempo's **Trace to profiles** at `span_gpu_time` (the compose stack does).

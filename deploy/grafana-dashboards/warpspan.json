@@ -131,7 +131,7 @@
       "id": 3,
       "type": "flamegraph",
       "title": "GPU time by layer and kernel",
-      "description": "GPU time of every kernel over the time range, under the NVTX ranges it was launched in.",
+      "description": "GPU time of every kernel over the time range, under the NVTX ranges (for TensorRT: the layers) it was launched in. Kernels launched inside a request sit under a group row such as \"[spans 3f2a1c \u00b7 typical]\": requests that did the same work, split into typical and slow ones. A kernel used by many layers is spread thin here; the panel below has it in one piece.",
       "datasource": {
         "type": "grafana-pyroscope-datasource",
         "uid": "pyroscope"
@@ -158,6 +158,36 @@
       "options": {}
     },
     {
+      "id": 5,
+      "type": "flamegraph",
+      "title": "GPU time by kernel",
+      "description": "The same GPU time per kernel, whatever launched it: each kernel is one bar. To see which layers use a kernel, select it in the panel above and open the sandwich view.",
+      "datasource": {
+        "type": "grafana-pyroscope-datasource",
+        "uid": "pyroscope"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 54,
+        "w": 24,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-pyroscope-datasource",
+            "uid": "pyroscope"
+          },
+          "queryType": "profile",
+          "profileTypeId": "gpu:kernel_gpu_time:nanoseconds:gpu:nanoseconds",
+          "labelSelector": "{service_name=\"$service\"}",
+          "groupBy": []
+        }
+      ],
+      "options": {}
+    },
+    {
       "id": 4,
       "type": "table",
       "title": "Slowest recorded requests",
@@ -168,7 +198,7 @@
       "description": "The slowest request of every 5 seconds while the app was recording, slowest first. Each one has a timeline window above and GPU profiles on its spans. Click a trace ID to open the trace. Requests outside a recording are in Tempo but have no profile.",
       "gridPos": {
         "x": 0,
-        "y": 54,
+        "y": 64,
         "w": 24,
         "h": 10
       },

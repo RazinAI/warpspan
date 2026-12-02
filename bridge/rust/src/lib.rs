@@ -52,6 +52,7 @@ pub const PROFILE_ID_ATTRIBUTE: &str = "pyroscope.profile.id";
 const WARN_AFTER_ENTERS: u32 = 10_000;
 
 type SetSpanFn = unsafe extern "C" fn(*const u8, *const u8);
+type RecordingFn = unsafe extern "C" fn() -> libc::c_int;
 
 /// Why the layer couldn't be created.
 #[derive(Debug)]
@@ -78,6 +79,7 @@ impl std::error::Error for Error {}
 /// bridges.
 pub struct WarpspanLayer {
     set_span: SetSpanFn,
+    recording: Option<RecordingFn>, // warpspan_recording; None with older libraries
     seen_otel_span: AtomicBool,
     enters_without_otel_span: AtomicU32,
 }
@@ -127,8 +129,11 @@ impl WarpspanLayer {
                     "{path}: ABI version {version}, bridge expects {ABI_VERSION}"
                 )));
             }
+            let recording = sym(c"warpspan_recording"); // missing in older libraries
             Ok(WarpspanLayer {
                 set_span: std::mem::transmute::<*mut libc::c_void, SetSpanFn>(set),
+                recording: (!recording.is_null())
+                    .then(|| std::mem::transmute::<*mut libc::c_void, RecordingFn>(recording)),
                 seen_otel_span: AtomicBool::new(false),
                 enters_without_otel_span: AtomicU32::new(0),
             })
@@ -148,7 +153,11 @@ impl WarpspanLayer {
         let (trace_id, span_id) = (sc.trace_id().to_bytes(), sc.span_id().to_bytes());
         // SAFETY: 16- and 8-byte buffers, as warpspan_set_span expects.
         unsafe { (self.set_span)(trace_id.as_ptr(), span_id.as_ptr()) };
-        if tag && span.is_recording() {
+        // Not while the library is idle (recording on demand): the span then
+        // has no profile, and Grafana offers one for every span with this
+        // attribute.
+        // SAFETY: warpspan_recording takes no arguments.
+        if tag && span.is_recording() && self.recording.is_none_or(|f| unsafe { f() } != 0) {
             span.set_attribute(KeyValue::new(
                 PROFILE_ID_ATTRIBUTE,
                 sc.span_id().to_string(),

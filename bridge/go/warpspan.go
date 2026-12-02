@@ -55,6 +55,8 @@ static int swap_span(void *set, void *get, const uint8_t *trace_id, const uint8_
 	return had_prev;
 }
 
+static int call_recording(void *fn) { return ((int (*)(void))fn)(); }
+
 static void call_set_span(void *fn, const uint8_t *trace_id, const uint8_t *span_id) {
 	((set_span_fn)fn)(trace_id, span_id);
 }
@@ -95,6 +97,7 @@ var ErrNotConfigured = errors.New("warpspan: CUDA_INJECTION64_PATH is not set")
 type library struct {
 	setSpan, getSpan unsafe.Pointer
 	flush            unsafe.Pointer // optional: older libraries lack warpspan_flush
+	recording        unsafe.Pointer // optional: warpspan_recording
 }
 
 var (
@@ -139,7 +142,7 @@ func Install(path string) error {
 		C.dlclose(handle)
 		return fmt.Errorf("warpspan: %s has ABI version %d, bridge expects %d", path, v, abiVersion)
 	}
-	lib.Store(&library{setSpan: set, getSpan: get, flush: sym("warpspan_flush")})
+	lib.Store(&library{setSpan: set, getSpan: get, flush: sym("warpspan_flush"), recording: sym("warpspan_recording")})
 	return nil
 }
 
@@ -180,7 +183,9 @@ func Do(ctx context.Context, fn func()) {
 			C.call_set_span(l.setSpan, nil, nil)
 		}
 	}()
-	if tag != 0 && span.IsRecording() {
+	// Not while the library is idle (recording on demand): the span then has
+	// no profile, and Grafana offers one for every span with this attribute.
+	if tag != 0 && span.IsRecording() && (l.recording == nil || C.call_recording(l.recording) != 0) {
 		span.SetAttributes(attribute.String(ProfileIDAttribute, sid.String()))
 	}
 	fn()

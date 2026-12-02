@@ -44,6 +44,16 @@ int warpspan_get_span(uint8_t *trace_id, uint8_t *span_id);
 void warpspan_span_parent(const uint8_t *trace_id, const uint8_t *span_id, const uint8_t *parent_span_id);
 
 /*
+ * 1 while kernels launched now are recorded, 0 while the library is idle
+ * (recording on demand: the agent runs with --record=triggered and no
+ * recording is running) or switched off. The bridges set the profile attribute only on spans
+ * that become current while this is 1, so that only spans with a profile
+ * offer one. Added after ABI version 1 was published: look it up as an
+ * optional symbol.
+ */
+int warpspan_recording(void);
+
+/*
  * Hand all records of finished kernels to the agent now, as the library does at
  * exit through atexit(), which runtimes such as Go skip. Synchronise the GPU
  * first: kernels still running are not included. Records are dropped, as

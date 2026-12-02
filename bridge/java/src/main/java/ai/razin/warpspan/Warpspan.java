@@ -52,6 +52,9 @@ public final class Warpspan {
 
   private static boolean installed; // guarded by Warpspan.class
   static MethodHandle getSpan; // warpspan_get_span, for tests
+  // warpspan_recording: 0 while the library is idle (recording on demand). Null with older
+  // libraries.
+  private static volatile MethodHandle recording;
 
   private Warpspan() {}
 
@@ -105,6 +108,10 @@ public final class Warpspan {
                           s,
                           FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
                           critical))
+              .orElse(null);
+      recording =
+          lib.find("warpspan_recording")
+              .map(s -> linker.downcallHandle(s, FunctionDescriptor.of(ValueLayout.JAVA_INT)))
               .orElse(null);
     } catch (Throwable e) { // e.g. the file is missing, or native access is denied
       log.warning("warpspan: cannot load " + libraryPath + ": " + e + "; span bridge disabled");
@@ -179,7 +186,12 @@ public final class Warpspan {
             MemorySegment.ofArray(sc.getTraceIdBytes()), MemorySegment.ofArray(sc.getSpanIdBytes()));
         String spanId = sc.getSpanId();
         if (tag && !Objects.equals(lastTagged.get(), spanId) && span.isRecording()) {
-          span.setAttribute(PROFILE_ID_ATTRIBUTE, spanId);
+          // Not while the library is idle: the span then has no profile, and Grafana offers one
+          // for every span with this attribute.
+          MethodHandle rec = recording;
+          if (rec == null || (int) rec.invokeExact() != 0) {
+            span.setAttribute(PROFILE_ID_ATTRIBUTE, spanId);
+          }
           lastTagged.set(spanId);
         }
       } catch (Error e) {

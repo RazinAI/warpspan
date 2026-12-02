@@ -68,6 +68,9 @@ def _load(path: str) -> ctypes.PyDLL:
         lib.warpspan_span_parent.restype = None
     except AttributeError:  # libraries older than parent spans
         pass
+    if hasattr(lib, "warpspan_recording"):  # also missing in older libraries
+        lib.warpspan_recording.argtypes = []
+        lib.warpspan_recording.restype = ctypes.c_int
     abi = lib.warpspan_abi_version()
     if abi != _ABI_VERSION:
         raise RuntimeError(f"{path}: ABI version {abi}, bridge expects {_ABI_VERSION}")
@@ -80,6 +83,9 @@ class _WarpspanRuntimeContext(_RuntimeContext):
         self._set_span = lib.warpspan_set_span
         # Lets the agent count a span's kernels in its parent spans too.
         self._span_parent = getattr(lib, "warpspan_span_parent", None)
+        # 0 while the library is idle (recording on demand): spans then have no
+        # profile, and Grafana offers one for every span with the attribute.
+        self._recording = getattr(lib, "warpspan_recording", None)
 
     def attach(self, context: Any) -> Any:
         token = self._inner.attach(context)
@@ -103,7 +109,8 @@ class _WarpspanRuntimeContext(_RuntimeContext):
                 if _watcher_id is not None:
                     _ids.set(trace_id + span_id)
                 if tag and getattr(_tagged, "span_id", 0) != sc.span_id and span.is_recording():
-                    span.set_attribute(_PROFILE_ID_ATTR, format(sc.span_id, "016x"))
+                    if self._recording is None or self._recording():
+                        span.set_attribute(_PROFILE_ID_ATTR, format(sc.span_id, "016x"))
                     _tagged.span_id = sc.span_id
                     # SDK spans know their parent; a remote one is another service's.
                     parent = getattr(span, "parent", None)

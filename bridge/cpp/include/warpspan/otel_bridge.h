@@ -47,6 +47,7 @@ namespace detail {
 
 using SetSpanFn = void (*)(const uint8_t *trace_id, const uint8_t *span_id);
 using SpanParentFn = void (*)(const uint8_t *trace_id, const uint8_t *span_id, const uint8_t *parent_span_id);
+using RecordingFn = int (*)();
 
 // The sampled, local span in context, or an invalid SpanContext.
 inline opentelemetry::trace::SpanContext LocalSpan(const opentelemetry::context::Context &context) noexcept {
@@ -66,8 +67,11 @@ inline opentelemetry::trace::SpanContext LocalSpan(const opentelemetry::context:
 // the trace backend and a remote parent belongs to another service.
 class ContextStorage final : public opentelemetry::context::RuntimeContextStorage {
  public:
-  ContextStorage(SetSpanFn set_span, SpanParentFn span_parent) noexcept
-      : inner_(new opentelemetry::context::ThreadLocalContextStorage()), set_span_(set_span), span_parent_(span_parent) {}
+  ContextStorage(SetSpanFn set_span, SpanParentFn span_parent, RecordingFn recording = nullptr) noexcept
+      : inner_(new opentelemetry::context::ThreadLocalContextStorage()),
+        set_span_(set_span),
+        span_parent_(span_parent),
+        recording_(recording) {}
 
   opentelemetry::context::Context GetCurrent() noexcept override { return inner_->GetCurrent(); }
 
@@ -128,8 +132,10 @@ class ContextStorage final : public opentelemetry::context::RuntimeContextStorag
 
     // Tag each span once per thread: SetAttribute on an SDK span takes a lock,
     // and the same span is re-attached whenever only other context values change.
+    // Not while the library is idle (recording on demand): the span then has
+    // no profile, and Grafana offers one for every span with this attribute.
     static thread_local trace::SpanId last_tagged;
-    if (tag && sc.span_id() != last_tagged && (*span)->IsRecording()) {
+    if (tag && sc.span_id() != last_tagged && (*span)->IsRecording() && (!recording_ || recording_())) {
       char hex[16];
       sc.span_id().ToLowerBase16(hex);
       (*span)->SetAttribute(kProfileIdAttribute, opentelemetry::nostd::string_view(hex, sizeof(hex)));
@@ -141,6 +147,7 @@ class ContextStorage final : public opentelemetry::context::RuntimeContextStorag
   opentelemetry::nostd::shared_ptr<RuntimeContextStorage> inner_;
   SetSpanFn set_span_;
   SpanParentFn span_parent_;  // null with libraries older than warpspan_span_parent
+  RecordingFn recording_;     // null with libraries older than warpspan_recording
 };
 
 }  // namespace detail
@@ -177,7 +184,8 @@ inline bool Install(const char *library_path = nullptr) noexcept {
   // ThreadLocalContextStorage keeps its stack in one static thread_local, so
   // the new storage sees what the default one already holds.
   auto span_parent = reinterpret_cast<detail::SpanParentFn>(dlsym(lib, "warpspan_span_parent"));  // optional
-  auto *storage = new detail::ContextStorage(set_span, span_parent);
+  auto recording = reinterpret_cast<detail::RecordingFn>(dlsym(lib, "warpspan_recording"));  // optional
+  auto *storage = new detail::ContextStorage(set_span, span_parent, recording);
   context::RuntimeContext::SetRuntimeContextStorage(
       opentelemetry::nostd::shared_ptr<context::RuntimeContextStorage>(storage));
   storage->Publish(context::RuntimeContext::GetCurrent(), /*tag=*/false);  // a span may be active here

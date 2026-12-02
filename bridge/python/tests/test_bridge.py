@@ -64,6 +64,30 @@ def test_current_span_gets_profile_id_for_grafana():
     assert "pyroscope.profile.id" not in background.attributes
 
 
+def test_no_profile_id_while_the_library_is_idle():
+    # Recording on demand: an idle library records nothing, so the span has no
+    # profile for Grafana to offer. The library reads WARPSPAN_RECORD when it
+    # is loaded, hence a new process.
+    code = (
+        "import sys, warpspan\n"
+        "from opentelemetry import trace\n"
+        "from opentelemetry.sdk.trace import TracerProvider\n"
+        "assert warpspan.install(sys.argv[1])\n"
+        "with TracerProvider().get_tracer('t').start_as_current_span('s') as s:\n"
+        "    pass\n"
+        "print(sorted(s.attributes))\n"
+    )
+    for mode, want in (("triggered", "[]"), ("always", "['pyroscope.profile.id']")):
+        out = subprocess.run(
+            [sys.executable, "-c", code, str(LIB)],
+            env={**os.environ, "WARPSPAN_RECORD": mode},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert out.stdout.strip() == want, (mode, out.stdout, out.stderr)
+
+
 def test_profile_id_is_set_once_per_span(monkeypatch):
     span = tracer.start_span("reattached")
     calls = []
