@@ -28,7 +28,7 @@ In Grafana, open **Dashboards → Warpspan → Warpspan** and pick a service. Th
 - Click ▸ on a row to see what ran inside it, down to the kernels (the **GPU** row under a label).
 - Drag across the time axis to zoom in; `W`/`S` zoom, `A`/`D` move.
 - Click a bar to see its details: kernel name, stream, launching thread, span. Each kernel is linked to the NVTX range it was launched in (a Perfetto flow).
-- Below the timeline: time per stage (`nvtx_time`) and GPU time per layer and kernel (`gpu_time`) over the whole time range, and the slowest requests, linked to their traces.
+- Below the timeline: time per stage (`nvtx_time`) and GPU time per layer and kernel (`gpu_time`) over the whole time range, and the slowest requests that have a window, linked to their traces.
 
 The viewer is [Perfetto](https://perfetto.dev), the open-source trace viewer Nsight-style tools use, inside a Grafana panel.
 

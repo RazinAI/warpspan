@@ -52,7 +52,8 @@ Without `--service`, every service records. With a gateway token, add `--token` 
 - Only Editors and Admins see the button and can use it: Grafana checks the role before it passes the request on. Viewers see only which recordings are running.
 - The list has the services that are connected to an agent in `triggered` mode right now, so a service that has never recorded can be picked. The row is hidden when there are none, for example when the agents run with `--record=always`.
 - If the gateway has tokens, put its upload token in the Warpspan data source as **Recording token** (in a provisioning file: `secureJsonData.recordToken`). Grafana keeps it and adds it on its side; browsers never get it.
-- It needs plugins 0.3.1, and a gateway and agents at least as new as them.
+- While a recording runs, the dashboard refreshes itself every 5 seconds: the first windows show up about 10 seconds after the click, and the profiles below them a little later.
+- It needs plugins 0.3.3, and a gateway and agents at least as new as 0.3.1's.
 
 **From an alert:** point a webhook at the gateway.
 
@@ -80,6 +81,7 @@ On one machine without a gateway, the same API is on the agent's `--timeline-lis
 - **Idle isn't free after the first recording.** See the numbers above: in the worst case a process stays about 15% slower at launching until it restarts.
 
 - **Nothing is recorded between triggers:** no profiles in Pyroscope, no timeline windows. Traces are unaffected; they come from OpenTelemetry.
+- **Traces from outside a recording have no profile.** Their spans still show **Profiles for this span**, which then opens an empty profile. The dashboard's **Slowest recorded requests** table lists only requests that were recorded.
 - **The request that fired the alert isn't recorded,** only what follows. This fits a service that stays slow, which is what an alert detects. It can't catch a single slow request; for that, record all the time.
 - A request already running when the recording starts is recorded from that moment: its kernels are linked to it, and its NVTX ranges count from the start of the recording. An NVTX range still open when a recording ends isn't counted in it.
 - Each recording gets a timeline window at its start and one at its end, besides the usual ones.

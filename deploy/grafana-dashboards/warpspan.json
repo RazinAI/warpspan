@@ -109,7 +109,7 @@
       "gridPos": {
         "x": 0,
         "y": 26,
-        "w": 12,
+        "w": 24,
         "h": 14
       },
       "targets": [
@@ -137,9 +137,9 @@
         "uid": "pyroscope"
       },
       "gridPos": {
-        "x": 12,
-        "y": 26,
-        "w": 12,
+        "x": 0,
+        "y": 40,
+        "w": 24,
         "h": 14
       },
       "targets": [
@@ -160,15 +160,15 @@
     {
       "id": 4,
       "type": "table",
-      "title": "Slowest requests",
+      "title": "Slowest recorded requests",
       "datasource": {
-        "type": "tempo",
-        "uid": "tempo"
+        "type": "razinai-warpspan-datasource",
+        "uid": "warpspan"
       },
-      "description": "Requests (root spans) in the time range, slowest first. Click a trace ID to open the trace.",
+      "description": "The slowest request of every 5 seconds while the app was recording, slowest first. Each one has a timeline window above and GPU profiles on its spans. Click a trace ID to open the trace. Requests outside a recording are in Tempo but have no profile.",
       "gridPos": {
         "x": 0,
-        "y": 40,
+        "y": 54,
         "w": 24,
         "h": 10
       },
@@ -176,16 +176,41 @@
         {
           "refId": "A",
           "datasource": {
-            "type": "tempo",
-            "uid": "tempo"
+            "type": "razinai-warpspan-datasource",
+            "uid": "warpspan"
           },
-          "queryType": "traceql",
-          "query": "{resource.service.name=\"$service\" && nestedSetParent < 0}",
-          "limit": 50,
-          "tableType": "traces"
+          "service": "$service",
+          "reason": "slowest"
         }
       ],
       "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "end": true,
+              "reason": true,
+              "file": true,
+              "bytes": true,
+              "pid": true,
+              "cut": true
+            },
+            "indexByName": {
+              "trace_id": 0,
+              "start": 1,
+              "duration": 2,
+              "service": 3,
+              "node": 4
+            },
+            "renameByName": {
+              "trace_id": "Trace ID",
+              "start": "Start time",
+              "duration": "Duration",
+              "service": "Service",
+              "node": "Node"
+            }
+          }
+        },
         {
           "id": "sortBy",
           "options": {
@@ -200,6 +225,28 @@
       ],
       "options": {
         "showHeader": true
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Trace ID"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open this trace",
+                    "url": "/explore?schemaVersion=1&orgId=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22tempo%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22tempo%22%7D%2C%22queryType%22%3A%22traceql%22%2C%22query%22%3A%22${__value.raw}%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22${__from}%22%2C%22to%22%3A%22${__to}%22%7D%7D%7D"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
       }
     }
   ]

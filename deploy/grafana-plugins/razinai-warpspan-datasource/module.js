@@ -49,13 +49,15 @@ define(['@grafana/data', '@grafana/runtime', '@grafana/ui', 'react'], function (
       // asks again when they change.
       var tpl = runtime.getTemplateSrv();
       var at = parseFloat(tpl.replace('${at}', options.scopedVars)), dur = parseFloat(tpl.replace('${dur}', options.scopedVars));
-      if (isFinite(at) && at > 0) {
-        from = Math.floor(at) - 120000;
-        to = Math.ceil(at + (isFinite(dur) && dur > 0 ? dur : 0)) + 120000;
-      }
+      var near = null;
+      if (isFinite(at) && at > 0)
+        near = [Math.floor(at) - 120000, Math.ceil(at + (isFinite(dur) && dur > 0 ? dur : 0)) + 120000];
       var frames = await Promise.all(options.targets.filter(function (t) { return !t.hide; }).map(async function (t) {
         var service = runtime.getTemplateSrv().replace(t.service || '', options.scopedVars);
-        var list = (await self.windows(service, from, to)) || [];
+        // A target with a reason (the "Slowest requests" table) lists the
+        // windows kept for that reason over the dashboard's own time range.
+        var list = (await (near && !t.reason ? self.windows(service, near[0], near[1]) : self.windows(service, from, to))) || [];
+        if (t.reason) list = list.filter(function (w) { return w.reason === t.reason; });
         return data.createDataFrame({
           refId: t.refId,
           name: 'windows',
@@ -63,6 +65,8 @@ define(['@grafana/data', '@grafana/runtime', '@grafana/ui', 'react'], function (
           fields: [
             { name: 'start', type: data.FieldType.time, values: list.map(function (w) { return Date.parse(w.start); }) },
             { name: 'end', type: data.FieldType.time, values: list.map(function (w) { return Date.parse(w.end); }) },
+            { name: 'duration', type: data.FieldType.number, config: { unit: 'ms' },
+              values: list.map(function (w) { return Date.parse(w.end) - Date.parse(w.start); }) },
             { name: 'reason', type: data.FieldType.string, values: list.map(function (w) { return w.reason; }) },
             { name: 'cut', type: data.FieldType.boolean, values: list.map(function (w) { return !!w.cut; }) },
             { name: 'service', type: data.FieldType.string, values: list.map(function (w) { return w.service; }) },

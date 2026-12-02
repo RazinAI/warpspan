@@ -73,7 +73,13 @@ define(['@grafana/data', '@grafana/runtime', 'react'], function (data, runtime, 
     var b = React.useState(false), busy = b[0], setBusy = b[1];
     var t = React.useState(0), setTick = t[1];
 
-    function take(st) { setGot({ st: st || {}, at: Date.now() }); }
+    function take(st) {
+      setGot(function (old) {
+        var busy = ((st && st.active) || []).length > 0;
+        // 20 s after the last recording ends, its last window has been written.
+        return { st: st || {}, at: Date.now(), hotUntil: busy ? Date.now() + 20000 : (old && old.hotUntil) || 0 };
+      });
+    }
     React.useEffect(function () {
       if (!inst || !inst.recording) return;
       var live = true;
@@ -103,6 +109,25 @@ define(['@grafana/data', '@grafana/runtime', 'react'], function (data, runtime, 
       var id = setInterval(function () { setTick(function (x) { return x + 1; }); }, 1000);
       return function () { clearInterval(id); };
     }, [any]);
+    // While something records, and until its last window is written, refresh
+    // the dashboard every 5 s, so windows and profiles appear without a
+    // click. Grafana has no supported call for this from a panel
+    // (RefreshEvent and the refresh URL parameter do nothing on a loaded
+    // dashboard, checked on 13.3), so this asks the dashboard's own time
+    // range to refresh; where that isn't there, the Refresh button is needed.
+    var hot = any || (got && Date.now() < got.hotUntil);
+    React.useEffect(function () {
+      if (!hot) return;
+      var id = setInterval(function () {
+        try {
+          if (runtime.locationService.getSearchObject().refresh) return; // the dashboard refreshes itself
+          var ctx = window.__grafanaSceneContext, range = ctx && ctx.state && ctx.state.$timeRange;
+          if (range && typeof range.onRefresh === 'function') range.onRefresh();
+        } catch (x) {}
+      }, 5000);
+      return function () { clearInterval(id); };
+    }, [hot]);
+    React.useEffect(function () { if (p.onRecording) p.onRecording(any); }, [any]);
 
     if (!got || got.st.mode !== 'triggered' || (!services.length && !any)) return null;
     var n = parseFloat(mins), ok = isFinite(n) && n >= 0.1 && n <= 60;
@@ -154,6 +179,7 @@ define(['@grafana/data', '@grafana/runtime', 'react'], function (data, runtime, 
     var wins = all.slice(0, MAX_BUTTONS); // newest first
     var many = new Set(wins.map(function (w) { return w.service; })).size > 1;
     var sel = React.useState(null), picked = sel[0], setPicked = sel[1];
+    var rec = React.useState(false), recording = rec[0], setRecording = rec[1];
     var msg = React.useState(''), error = msg[0], setError = msg[1];
     var iframe = React.useRef(null), ready = React.useRef(null);
     var dark = runtime.config.theme2 ? runtime.config.theme2.isDark : true;
@@ -261,6 +287,7 @@ define(['@grafana/data', '@grafana/runtime', 'react'], function (data, runtime, 
     if (ds.wrong) note = 'This panel needs the Warpspan data source (with a Viewer URL) as its query.';
     else if (props.data.error) note = 'The Warpspan data source failed: ' + (props.data.error.message || 'unknown error');
     else if (base && !origin) note = 'The data source’s Viewer URL must be an http(s) URL.';
+    else if (base && !wins.length && recording) note = 'Recording. The first windows appear here in a few seconds.';
     else if (base && !wins.length) note = 'No timeline windows in this time range. Windows are kept every minute and around the slowest request while the app records; widen the time range or wait a minute.';
 
     var bar = h('div', { style: { display: 'flex', gap: 6, overflowX: 'auto', whiteSpace: 'nowrap', paddingBottom: 6 } },
@@ -292,7 +319,7 @@ define(['@grafana/data', '@grafana/runtime', 'react'], function (data, runtime, 
     }
     return h('div', { style: { display: 'flex', flexDirection: 'column', width: props.width, height: props.height } },
       from,
-      ds.inst ? h(RecordControl, { inst: ds.inst, service: svc }) : null,
+      ds.inst ? h(RecordControl, { inst: ds.inst, service: svc, onRecording: setRecording }) : null,
       wins.length ? bar : null,
       note || error ? h('div', { style: { padding: '8px 4px', color: error ? '#ff5f5f' : 'inherit' } }, note || error) : null,
       // Always mounted once there's a viewer, so the handshake isn't lost when

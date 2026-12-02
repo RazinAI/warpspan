@@ -7,7 +7,7 @@
     "description": "Timeline windows from the Warpspan gateway, for the Warpspan timeline panel",
     "author": { "name": "RazinAI" },
     "keywords": ["gpu", "cuda", "timeline", "nvtx", "perfetto"],
-    "version": "0.3.1",
+    "version": "0.3.3",
     "updated": "2026-12-01"
   },
   "routes": [
