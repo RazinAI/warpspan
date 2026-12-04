@@ -80,12 +80,17 @@ def test_no_profile_id_while_the_library_is_idle():
     for mode, want in (("triggered", "[]"), ("always", "['pyroscope.profile.id']")):
         out = subprocess.run(
             [sys.executable, "-c", code, str(LIB)],
-            env={**os.environ, "WARPSPAN_RECORD": mode},
+            # The child doesn't get pytest's import path: give it this process's.
+            env={
+                **os.environ,
+                "WARPSPAN_RECORD": mode,
+                "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
+            },
             capture_output=True,
             text=True,
-            check=True,
+            check=False,
         )
-        assert out.stdout.strip() == want, (mode, out.stdout, out.stderr)
+        assert out.returncode == 0 and out.stdout.strip() == want, (mode, out.stdout, out.stderr)
 
 
 def test_profile_id_is_set_once_per_span(monkeypatch):
