@@ -68,7 +68,7 @@ For a Collector that needs authentication, set `otlp.headers` or `otlp.headersFr
 Take the files from the [latest release](https://github.com/RazinAI/warpspan/releases/latest). Pick the CUDA build that is no newer than what `nvidia-smi` shows: 11.8, 12.4, 12.6, 12.8 or 13.0. For a driver that shows 12.8, take 12.8.
 
 ```sh
-V=0.1.0
+V=0.2.0
 CUDA=12.6
 base=https://github.com/RazinAI/warpspan/releases/download/v$V
 curl -fsSLO $base/warpspan-$V-cuda$CUDA-linux-x86_64.tar.gz
@@ -212,13 +212,46 @@ The library reads the service name only from `OTEL_SERVICE_NAME` (or `service.na
 <Tabs groupId="platform" persist items={['Kubernetes', 'Linux server']}>
 <Tab value="Kubernetes">
 
-The chart doesn't change your pods yet, so the GPU workload gets these additions to its pod template:
+Label the workload's pods. In a Deployment or StatefulSet that is the pod template:
+
+```yaml
+spec:
+  template:
+    metadata:
+      labels:
+        warpspan.razin.ai/inject: "true"
+      annotations:
+        warpspan.razin.ai/service-name: my-app   # the name your traces use
+```
+
+The chart's webhook then adds the rest to every new pod with that label:
 
 - an init container from the `warpspan-inject` image, which copies the library and the Python bridge into an `emptyDir`;
 - the agent's socket directory from the node, as a read-only `hostPath`;
-- the environment variables, plus `WARPSPAN_SOCKET` for where the socket is mounted.
+- the environment variables above, plus `WARPSPAN_SOCKET` for where the socket is mounted.
 
-Save this as `warpspan-patch.yaml`. Change `my-app` to your container's name and your service name, and pick the inject tag for your CUDA version (`0.1.0-cuda11.8`, `-cuda12.4`, `-cuda12.6`, `-cuda12.8` or `-cuda13.0`):
+Changing the pod template rolls the pods, so they come back with Warpspan. To turn it on for a whole namespace instead, label the namespace and restart its workloads. In a labelled namespace only pods that ask for an `nvidia.com/` resource are changed:
+
+```sh
+kubectl label namespace my-namespace warpspan.razin.ai/inject=true
+kubectl -n my-namespace rollout restart deployment
+```
+
+Check a pod: it should have a `warpspan-init` init container.
+
+```sh
+kubectl -n my-namespace get pod <pod> -o jsonpath='{.spec.initContainers[*].name}'
+```
+
+Without the annotation, the service name is the pod's `app.kubernetes.io/name` label, then its `app` label, then the workload's name. If the pod already sets `OTEL_SERVICE_NAME`, that is kept. [Kubernetes](/docs/deploy/kubernetes#what-the-webhook-does) has the other annotations, for example to pick the CUDA build for one workload.
+
+`hostPath` volumes are rejected by the `baseline` and `restricted` [Pod Security](https://kubernetes.io/docs/concepts/security/pod-security-standards/) levels. If the app's namespace enforces one of them, it needs `privileged` for now. The `warpspan` namespace needs the same.
+
+#### Without the webhook
+
+With `webhook.enabled=false`, or to see exactly what is added, put the same fields in by hand.
+
+Save this as `warpspan-patch.yaml`. Change `my-app` to your container's name and your service name, and pick the inject tag for your CUDA version (`0.2.0-cuda11.8`, `-cuda12.4`, `-cuda12.6`, `-cuda12.8` or `-cuda13.0`):
 
 ```yaml
 spec:
@@ -226,7 +259,7 @@ spec:
     spec:
       initContainers:
         - name: warpspan-init
-          image: ghcr.io/razinai/warpspan-inject:0.1.0-cuda12.6
+          image: ghcr.io/razinai/warpspan-inject:0.2.0-cuda12.6
           volumeMounts:
             - name: warpspan
               mountPath: /target
@@ -265,8 +298,6 @@ kubectl -n my-namespace patch deployment my-app \
 ```
 
 If the app is deployed by Helm, Argo CD or Flux, a `kubectl patch` is undone on the next sync. Put the same fields in the app's own manifests instead: most charts take them as `initContainers`, `extraEnv`, `extraVolumes` and `extraVolumeMounts` values.
-
-`hostPath` volumes are rejected by the `baseline` and `restricted` [Pod Security](https://kubernetes.io/docs/concepts/security/pod-security-standards/) levels. If the app's namespace enforces one of them, it needs `privileged` for now. The `warpspan` namespace needs the same.
 
 </Tab>
 <Tab value="Linux server">

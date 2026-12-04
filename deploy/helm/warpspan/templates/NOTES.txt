@@ -4,12 +4,36 @@ The Warpspan agent runs on nodes matching:
 {{- end }}
 and exports profiles to {{ .Values.otlp.endpoint }}.
 
-To profile a GPU workload, add Warpspan to its pod spec. This chart doesn't
-change your pods (a mutating webhook that would do it doesn't exist yet):
+{{- $injectImage := printf "%s:%s" .Values.inject.image.repository (.Values.inject.image.tag | default .Chart.AppVersion) }}
+{{- with include "warpspan.cuda" . }}{{ $injectImage = printf "%s-cuda%s" $injectImage . }}{{ end }}
+{{- if .Values.webhook.enabled }}
+
+To profile a GPU workload, label its pods (in a Deployment: the pod template):
+
+  metadata:
+    labels:
+      warpspan.razin.ai/inject: "true"
+
+or label a namespace, for all its pods that ask for an nvidia.com/ resource:
+
+  kubectl label namespace <namespace> warpspan.razin.ai/inject=true
+
+New pods then get the library ({{ $injectImage }}), the agent's
+socket and the environment variables added. Existing pods need a restart:
+
+  kubectl rollout restart deployment/<name>
+
+The service name is taken from the pod's app.kubernetes.io/name or app label, or
+its workload's name; it must be the name your traces use. To set it, annotate
+the pod with warpspan.razin.ai/service-name, or set OTEL_SERVICE_NAME yourself.
+{{- else }}
+
+To profile a GPU workload, add Warpspan to its pod spec (webhook.enabled=true
+would do this for every pod labelled warpspan.razin.ai/inject=true):
 
   initContainers:
     - name: warpspan-init
-      image: {{ .Values.injectImage }}
+      image: {{ $injectImage }}
       volumeMounts:
         - { name: warpspan, mountPath: /target }
   containers:
@@ -28,8 +52,10 @@ change your pods (a mutating webhook that would do it doesn't exist yet):
   volumes:
     - { name: warpspan, emptyDir: {} }
     - { name: warpspan-run, hostPath: { path: {{ .Values.socketDir }} } }
+{{- end }}
 
-hostPath volumes need the "privileged" Pod Security level in both namespaces.
+GPU pods mount the socket as a hostPath volume, which needs the "privileged"
+Pod Security level in their namespace and in this one.
 Docs: https://warpspan.docs.razin.ai/docs/deploy/kubernetes
 {{- if and .Values.timeline.enabled .Values.gateway.enabled }}
 

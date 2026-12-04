@@ -1,5 +1,6 @@
-# What enabling warpspan on a GPU workload looks like, done by hand. A mutating
-# webhook would add exactly these fields automatically (not built yet).
+# What enabling warpspan on a GPU workload looks like, done by hand. The chart's
+# mutating webhook adds these fields to pods labelled
+# warpspan.razin.ai/inject: "true", so with the chart you only need the label.
 #
 # Added to the app pod:
 #   1. init container that copies libwarpspan.so + libcupti + the Python bridge
@@ -25,7 +26,7 @@ spec:
         type: DirectoryOrCreate
   initContainers:
     - name: warpspan-init
-      image: ghcr.io/razinai/warpspan-inject:0.1.0
+      image: ghcr.io/razinai/warpspan-inject:0.2.0
       volumeMounts:
         - name: warpspan
           mountPath: /target

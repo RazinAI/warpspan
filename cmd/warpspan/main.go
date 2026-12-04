@@ -28,7 +28,7 @@ import (
 	"github.com/RazinAI/warpspan/agent/timeline"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 // headerFlag parses key=value pairs (values percent-decoded, as in
 // OTEL_EXPORTER_OTLP_HEADERS).
@@ -65,6 +65,9 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if len(os.Args) > 1 && os.Args[1] == "gateway" {
 		os.Exit(runGateway(log, os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "webhook" {
+		os.Exit(runWebhook(log, os.Args[2:]))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "record" {
 		os.Exit(runRecord(os.Args[2:]))

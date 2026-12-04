@@ -180,11 +180,19 @@ helm install warpspan oci://ghcr.io/razinai/charts/warpspan \
   --set otlp.endpoint=http://otel-collector.observability.svc:4317
 ```
 
-GPU pods still need the init container, volumes and environment variables added
-by hand; `helm install` prints them, and
+The chart also installs a mutating webhook. Label a pod and it gets the init
+container, volumes and environment variables added when it is created (label a
+namespace for all its pods that ask for a GPU):
+
+```yaml
+metadata:
+  labels:
+    warpspan.razin.ai/inject: "true"
+```
+
 [`deploy/kubernetes/example-gpu-pod.yaml`](deploy/kubernetes/example-gpu-pod.yaml)
-shows them in full. A mutating webhook that would add them doesn't exist yet.
-`hostPath` volumes are rejected by the `baseline`/`restricted` Pod Security levels.
+shows what it adds, for doing it by hand. `hostPath` volumes are rejected by the
+`baseline`/`restricted` Pod Security levels.
 
 Without Helm, `helm template` renders the same manifests for `kubectl apply`.
 

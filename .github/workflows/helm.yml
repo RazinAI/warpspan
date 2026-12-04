@@ -7,9 +7,9 @@ name: helm
 on:
   push:
     branches: [master]
-    paths: ["deploy/helm/**", ".github/workflows/helm.yml"]
+    paths: ["deploy/helm/**", "deploy/kubernetes/test-webhook.sh", "agent/inject/**", "cmd/warpspan/**", ".github/workflows/helm.yml"]
   pull_request:
-    paths: ["deploy/helm/**", ".github/workflows/helm.yml"]
+    paths: ["deploy/helm/**", "deploy/kubernetes/test-webhook.sh", "agent/inject/**", "cmd/warpspan/**", ".github/workflows/helm.yml"]
   workflow_dispatch:
 
 permissions:
@@ -21,7 +21,21 @@ env:
   REGISTRY: oci://ghcr.io/razinai/charts
 
 jobs:
+  # The webhook in a real (kind) cluster: which pods get Warpspan added.
+  webhook:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+      - uses: helm/kind-action@v1
+        with:
+          install_only: true
+      - run: deploy/kubernetes/test-webhook.sh
+
   chart:
+    needs: webhook # nothing is published unless the webhook test passes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -36,6 +50,9 @@ jobs:
           helm template ci "$CHART_DIR" > /dev/null
           helm template ci "$CHART_DIR" --set otlp.headers.authorization=x > /dev/null
           helm template ci "$CHART_DIR" --set otlp.headersFromSecret.name=s > /dev/null
+          helm template ci "$CHART_DIR" --set webhook.enabled=false > /dev/null
+          helm template ci "$CHART_DIR" --set webhook.tls.existingSecret=s --set webhook.tls.caBundle=Zm9v > /dev/null
+          helm template ci "$CHART_DIR" --set inject.cuda=13.0 --set record=triggered > /dev/null
 
       - name: Package
         id: package

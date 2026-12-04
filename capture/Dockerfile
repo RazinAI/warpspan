@@ -28,4 +28,7 @@ COPY bridge/python/autoload/sitecustomize.py /out/python/sitecustomize.py
 
 FROM busybox:1.37
 COPY --from=build /out /warpspan
-CMD ["cp", "-a", "/warpspan/.", "/target/"]
+# Not root: pods with runAsNonRoot would refuse to start the init container.
+# Hence also "cp -r" rather than "cp -a", which would try to keep root's ownership.
+USER 65532:65532
+CMD ["cp", "-r", "/warpspan/.", "/target/"]

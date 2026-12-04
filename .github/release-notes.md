@@ -38,6 +38,10 @@ helm install warpspan oci://ghcr.io/razinai/charts/warpspan --version ${CHART_VE
   --set otlp.endpoint=http://otel-collector.observability.svc:4317
 ```
 
+Upgrading from chart 0.1.0: use `--reset-then-reuse-values` instead of `--reuse-values`, and `inject.image.*` instead of `injectImage`.
+
+Then label the GPU pods (or their namespace) with `warpspan.razin.ai/inject: "true"`: the chart's webhook adds the library to new pods. Pick the CUDA build with `--set-string inject.cuda=13.0`.
+
 Images: `ghcr.io/razinai/warpspan-agent:${VERSION}` and `ghcr.io/razinai/warpspan-inject:${VERSION}-cuda<X.Y>` (plain `${VERSION}` is CUDA 12.6).
 
 ### Other bridges

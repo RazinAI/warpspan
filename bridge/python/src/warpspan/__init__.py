@@ -14,4 +14,4 @@ It enables itself without code changes, either through ``opentelemetry-instrumen
 from ._bridge import install
 
 __all__ = ["install"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

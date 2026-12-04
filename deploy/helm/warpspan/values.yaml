@@ -130,6 +130,57 @@ securityContext:
 updateStrategy:
   type: RollingUpdate
 
-# Shown in the install notes: the image whose init container puts
-# libwarpspan.so into GPU pods. Build it with capture/Dockerfile for your CUDA.
-injectImage: ghcr.io/razinai/warpspan-inject:0.1.0
+# What the webhook puts into GPU pods (and what the install notes show for
+# adding it by hand).
+inject:
+  # The image whose init container copies libwarpspan.so, its libcupti and the
+  # Python span bridge into the pod. CI publishes one per CUDA version.
+  image:
+    repository: ghcr.io/razinai/warpspan-inject
+    # Defaults to the chart's appVersion.
+    tag: ""
+  # The CUDA build pods get, e.g. "12.6": the tag becomes <tag>-cuda12.6. Pick
+  # one no newer than your nodes' driver supports (nvidia-smi: "CUDA Version").
+  # Empty: the plain tag, which is the CUDA 12.6 build. One pod can differ with
+  # the annotation warpspan.razin.ai/cuda: "13.0".
+  cuda: ""
+  # Also set NVTX_INJECTION64_PATH, so NVTX ranges (TensorRT layers, PyTorch
+  # ranges, your own) are recorded.
+  nvtx: true
+
+# Mutating webhook: adds Warpspan to pods labelled
+#   warpspan.razin.ai/inject: "true"
+# and, in a namespace with that label, to every pod that asks for an
+# nvidia.com/ resource (a pod opts out with "false"). It adds the init container, the two volumes and the environment
+# variables; see the Kubernetes page of the docs for the pod annotations.
+webhook:
+  enabled: true
+  replicas: 1
+  # Ignore: if the webhook is down, pods start without Warpspan rather than
+  # not at all. Fail would block labelled pods until it is back.
+  failurePolicy: Ignore
+  timeoutSeconds: 5
+  # Namespaces whose pods are never changed. The release's own is always one.
+  excludeNamespaces: [kube-system, kube-public, kube-node-lease]
+  tls:
+    # By default the chart makes a self-signed certificate at install and keeps
+    # it. Tools that render charts without a cluster (helm template, Argo CD)
+    # would make a new one every time: give them a kubernetes.io/tls Secret for
+    # the webhook Service's name, <service>.<namespace>.svc, and its CA (base64
+    # PEM). The Service is <release>-warpspan-webhook, or <release>-webhook when
+    # the release name contains "warpspan": warpspan-webhook.warpspan.svc for
+    # "helm install warpspan -n warpspan".
+    existingSecret: ""
+    caBundle: ""
+  nodeSelector: {}
+  tolerations: []
+  # Merged over securityContext above.
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi

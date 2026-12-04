@@ -1,0 +1,189 @@
+{{- if .Values.injectImage }}
+{{- fail "injectImage was replaced by inject.image.repository, inject.image.tag and inject.cuda" }}
+{{- end }}
+{{- if .Values.webhook.enabled }}
+{{- $name := printf "%s-webhook" (include "warpspan.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- $secretName := .Values.webhook.tls.existingSecret | default $name }}
+{{- $caBundle := .Values.webhook.tls.caBundle }}
+{{- $checksum := $secretName }}
+{{- if not .Values.webhook.tls.existingSecret }}
+{{- /* A self-signed CA and a certificate for the Service, made once: later
+       upgrades reuse the Secret, so the API server keeps trusting the webhook. */}}
+{{- $crt := "" }}
+{{- $key := "" }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $name }}
+{{- if and $existing $existing.data (index $existing.data "ca.crt") (index $existing.data "tls.crt") (index $existing.data "tls.key") }}
+{{- $caBundle = index $existing.data "ca.crt" }}
+{{- $crt = index $existing.data "tls.crt" }}
+{{- $key = index $existing.data "tls.key" }}
+{{- else }}
+{{- $ca := genCA (printf "%s-ca" $name) 3650 }}
+{{- $dns := list $name (printf "%s.%s" $name .Release.Namespace) (printf "%s.%s.svc" $name .Release.Namespace) (printf "%s.%s.svc.cluster.local" $name .Release.Namespace) }}
+{{- $cert := genSignedCert (printf "%s.%s.svc" $name .Release.Namespace) nil $dns 3650 $ca }}
+{{- $caBundle = $ca.Cert | b64enc }}
+{{- $crt = $cert.Cert | b64enc }}
+{{- $key = $cert.Key | b64enc }}
+{{- end }}
+{{- $checksum = $crt | sha256sum }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "warpspan.webhookLabels" . | nindent 4 }}
+type: kubernetes.io/tls
+data:
+  ca.crt: {{ $caBundle }}
+  tls.crt: {{ $crt }}
+  tls.key: {{ $key }}
+---
+{{- else if not $caBundle }}
+{{- fail "webhook.tls.existingSecret needs webhook.tls.caBundle: the base64 CA certificate the API server checks the webhook against" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "warpspan.webhookLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.webhook.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "warpspan.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: webhook
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "warpspan.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: webhook
+      annotations:
+        checksum/tls: {{ $checksum | quote }}
+    spec:
+      # The webhook doesn't talk to the Kubernetes API; the API server calls it.
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.webhook.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.webhook.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: webhook
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - webhook
+            - --listen=0.0.0.0:9443
+            - --inject-image={{ .Values.inject.image.repository }}
+            - --inject-tag={{ .Values.inject.image.tag | default .Chart.AppVersion }}
+            - --cuda={{ include "warpspan.cuda" . }}
+            - --socket-dir={{ .Values.socketDir }}
+            - --record={{ .Values.record }}
+            - --nvtx={{ .Values.inject.nvtx }}
+          ports:
+            - name: https
+              containerPort: 9443
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 5
+          securityContext:
+            {{- toYaml (merge (dict) .Values.webhook.securityContext .Values.securityContext) | nindent 12 }}
+          resources:
+            {{- toYaml .Values.webhook.resources | nindent 12 }}
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/warpspan/tls
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ $secretName }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "warpspan.webhookLabels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: {{ include "warpspan.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: webhook
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ printf "%s-%s" $name .Release.Namespace | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "warpspan.webhookLabels" . | nindent 4 }}
+webhooks:
+  # Pods labelled warpspan.razin.ai/inject=true, in any namespace.
+  - name: pods.warpspan.razin.ai
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: {{ .Values.webhook.failurePolicy }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    reinvocationPolicy: IfNeeded
+    clientConfig:
+      caBundle: {{ $caBundle }}
+      service:
+        name: {{ $name }}
+        namespace: {{ .Release.Namespace }}
+        path: /mutate
+        port: 443
+    rules:
+      - { apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods], scope: Namespaced }
+    objectSelector:
+      matchLabels:
+        warpspan.razin.ai/inject: "true"
+    namespaceSelector:
+      matchExpressions:
+        - { key: kubernetes.io/metadata.name, operator: NotIn, values: {{ append (.Values.webhook.excludeNamespaces | default list) .Release.Namespace | uniq | toJson }} }
+  # Every pod of a namespace labelled warpspan.razin.ai/inject=true, except
+  # pods labelled warpspan.razin.ai/inject=false.
+  - name: namespaces.warpspan.razin.ai
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: {{ .Values.webhook.failurePolicy }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    reinvocationPolicy: IfNeeded
+    clientConfig:
+      caBundle: {{ $caBundle }}
+      service:
+        name: {{ $name }}
+        namespace: {{ .Release.Namespace }}
+        path: /mutate
+        port: 443
+    rules:
+      - { apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods], scope: Namespaced }
+    objectSelector:
+      matchExpressions:
+        - { key: warpspan.razin.ai/inject, operator: NotIn, values: ["true", "false"] }
+    namespaceSelector:
+      matchLabels:
+        warpspan.razin.ai/inject: "true"
+      matchExpressions:
+        - { key: kubernetes.io/metadata.name, operator: NotIn, values: {{ append (.Values.webhook.excludeNamespaces | default list) .Release.Namespace | uniq | toJson }} }
+{{- end }}

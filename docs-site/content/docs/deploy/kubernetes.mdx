@@ -1,14 +1,16 @@
 ---
 title: Kubernetes
-description: An agent DaemonSet on GPU nodes and an init container that puts the library into each GPU pod.
+description: An agent DaemonSet on GPU nodes, and a webhook that puts the library into the GPU pods you label.
 ---
 
 This page is the reference for the chart and images. For a walkthrough from install to Grafana, see [Add it to your service](/docs/setup) and pick the Kubernetes tab.
 
-The agent installs with a Helm chart. GPU pods still need a few lines added to their spec by hand; a mutating webhook that would add them doesn't exist yet. `deploy/kubernetes/example-gpu-pod.yaml` shows those lines in full.
+One Helm chart installs the agent on GPU nodes and a mutating webhook. The webhook adds Warpspan to every new pod labelled `warpspan.razin.ai/inject: "true"`: the init container, the volumes and the environment variables. `deploy/kubernetes/example-gpu-pod.yaml` shows what it adds, for doing it by hand.
 
 ```mermaid
 flowchart LR
+  api["API server"] -- "new pod with the label" --> hook["warpspan webhook"]
+  hook -- "adds init container,<br/>volumes, env" --> pod
   subgraph node["GPU node"]
     subgraph pod["your GPU pod"]
       init["init container<br/>copies libwarpspan.so"] --> app["app container<br/>CUDA_INJECTION64_PATH"]
@@ -34,10 +36,10 @@ CI publishes both images to GHCR:
 Pick the inject tag whose CUDA version is no newer than what your nodes' driver supports. The CUDA 13.0 build needs glibc 2.35 or newer in the app image; the others need 2.31. To build them yourself:
 
 ```sh
-docker build -f agent/Dockerfile -t <registry>/warpspan-agent:0.1.0 .
+docker build -f agent/Dockerfile -t <registry>/warpspan-agent:0.2.0 .
 docker build -f capture/Dockerfile \
   --build-arg CUDA_IMAGE=nvidia/cuda:<your CUDA>-devel-ubuntu20.04 \
-  -t <registry>/warpspan-inject:0.1.0 .
+  -t <registry>/warpspan-inject:0.2.0 .
 ```
 
 The inject image builds `libwarpspan.so` against the CUDA version you pass, bundles the matching `libcupti`, and adds the Python bridge. Pick a CUDA version no newer than your nodes' driver supports.
@@ -70,9 +72,102 @@ Without Helm, `helm template` renders the same manifests for `kubectl apply`.
 </Step>
 <Step>
 
-### Add Warpspan to a GPU workload
+### Label the GPU workload
 
-From `example-gpu-pod.yaml`, add to your pod:
+```yaml
+# in the Deployment's pod template
+metadata:
+  labels:
+    warpspan.razin.ai/inject: "true"
+```
+
+Or label a namespace. Every new pod in it that asks for an `nvidia.com/` resource is then included; its other pods (databases, jobs) are left alone:
+
+```sh
+kubectl label namespace my-namespace warpspan.razin.ai/inject=true
+```
+
+Only new pods are changed, so restart workloads that are already running (`kubectl rollout restart`).
+
+</Step>
+</Steps>
+
+## What the webhook does
+
+For each pod it is asked about, the webhook adds:
+
+- the `warpspan-init` init container, which copies the library into an `emptyDir` volume mounted at `/warpspan`;
+- the `hostPath` volume for the agent's socket directory, mounted read-only;
+- these environment variables:
+
+| Variable | Value | |
+| --- | --- | --- |
+| `CUDA_INJECTION64_PATH` | `/warpspan/libwarpspan.so` | CUDA loads the library |
+| `NVTX_INJECTION64_PATH` | the same | [NVTX ranges](/docs/nvtx); off with `inject.nvtx=false` |
+| `WARPSPAN_SOCKET` | `/var/run/warpspan/warpspan.sock` | the node's agent |
+| `PYTHONPATH` | `/warpspan/python`, put before the pod's own value | the Python span bridge |
+| `OTEL_SERVICE_NAME` | see below | only if the pod doesn't set it |
+| `OTEL_RESOURCE_ATTRIBUTES` | `k8s.pod.name`, `k8s.namespace.name`, `k8s.container.name`, added to the pod's own value | |
+| `WARPSPAN_RECORD` | `triggered` | only with `record=triggered` |
+
+Which containers: the ones that ask for an `nvidia.com/` resource. If none does (GPU time-slicing, a runtime class) and the pod carries the label itself, all of them. A pod that is only in a labelled namespace and asks for no GPU is not changed: label that pod.
+
+The service name is, in this order: the annotation `warpspan.razin.ai/service-name`, the label `app.kubernetes.io/name`, the label `app`, the workload's name (the Deployment's, not the ReplicaSet's), the pod's name. It has to be the name your traces use, so set the annotation if none of the others is.
+
+Pod annotations:
+
+| Annotation | |
+| --- | --- |
+| `warpspan.razin.ai/service-name` | the service name |
+| `warpspan.razin.ai/cuda` | the CUDA build for this pod, e.g. `"13.0"`; the default is the chart's `inject.cuda` |
+| `warpspan.razin.ai/inject-image` | another inject image altogether |
+| `warpspan.razin.ai/containers` | comma-separated container names, to pick them yourself |
+| `warpspan.razin.ai/python` | `"false"` leaves `PYTHONPATH` alone |
+
+A pod labelled `warpspan.razin.ai/inject: "false"` is left out of a labelled namespace. Pods the webhook changed carry the annotation `warpspan.razin.ai/injected: "true"`.
+
+What it leaves alone:
+
+- a container that already sets `CUDA_INJECTION64_PATH`, and a pod that already has a `warpspan-init` container;
+- a pod that already has a volume named `warpspan` or `warpspan-run`, and a container with something mounted at `/warpspan` or the socket directory;
+- Windows pods;
+- variables the pod takes with `valueFrom`;
+- `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` when the container uses `envFrom`, since a ConfigMap may already set them and a variable added here would override it. Set the `service-name` annotation.
+- pods in `kube-system`, `kube-public`, `kube-node-lease` and the chart's own namespace (`webhook.excludeNamespaces`).
+
+When the webhook skips something it says why, as an admission warning and in its own log (`kubectl -n warpspan logs deploy/warpspan-webhook`). For pods made by a Deployment or Job the warning goes to the controller, so the log is the place to look.
+
+The init container asks for 100m CPU and 128Mi memory, with limits equal to requests, so a pod in the Guaranteed QoS class stays in it. It runs as user 65532.
+
+Three things to know:
+
+- **An image that sets `PYTHONPATH` itself** (in its Dockerfile) loses that value, because Kubernetes can't see it. Set `PYTHONPATH` in the pod spec and the webhook puts the bridge in front of it, or use the `python: "false"` annotation and install the bridge with pip.
+- **If the webhook is down, pods start without Warpspan** rather than not at all (`webhook.failurePolicy: Ignore`). Nothing is added later; restart the pod once the webhook is back.
+
+- **A private inject image** is pulled with the GPU pod's own `imagePullSecrets`, in its namespace. The chart's `imagePullSecrets` covers only the agent, gateway and webhook.
+
+Webhook values:
+
+| Value | Default | |
+| --- | --- | --- |
+| `webhook.enabled` | `true` | |
+| `inject.image.repository`, `.tag` | `ghcr.io/razinai/warpspan-inject`, the chart's appVersion | the inject image |
+| `inject.cuda` | `""` (the 12.6 build) | default CUDA build, e.g. `"13.0"` |
+| `inject.nvtx` | `true` | set `NVTX_INJECTION64_PATH` |
+| `webhook.replicas` | `1` | |
+| `webhook.failurePolicy` | `Ignore` | `Fail` blocks labelled pods while the webhook is down |
+| `webhook.excludeNamespaces` | the `kube-` namespaces | never changed |
+| `webhook.tls.existingSecret`, `.caBundle` | | your own certificate |
+
+The API server calls the webhook over HTTPS. The chart makes a self-signed certificate at install and keeps it across upgrades. Tools that render the chart without asking the cluster (`helm template`, Argo CD) would make a new one each time: give those a `kubernetes.io/tls` Secret in `webhook.tls.existingSecret`, and its CA, base64-encoded, in `webhook.tls.caBundle`. The certificate must be for the webhook Service's name, `<service>.<namespace>.svc`: `warpspan-webhook.warpspan.svc` for the install above (`kubectl -n warpspan get svc` shows it).
+
+Upgrading from chart 0.1.0: the value `injectImage` is now `inject.image.repository`, `inject.image.tag` and `inject.cuda`, and `helm upgrade --reuse-values` needs to be `--reset-then-reuse-values` so the new defaults are read.
+
+On a private cluster whose control plane reaches nodes only on some ports (GKE private clusters, for example), allow the control plane to reach port 9443 on the nodes.
+
+## By hand
+
+With `webhook.enabled=false`, add the same things to the pod yourself, from `example-gpu-pod.yaml`:
 
 - the `warpspan-init` init container, which copies the library into an `emptyDir` volume mounted at `/warpspan`;
 - the `hostPath` volume for `/var/run/warpspan`, mounted read-only into the app container;
@@ -89,9 +184,6 @@ From `example-gpu-pod.yaml`, add to your pod:
   value: your-service
 ```
 
-</Step>
-</Steps>
-
 `hostPath` volumes are rejected by the `baseline` and `restricted` Pod Security levels, so the namespace needs `privileged` for now.
 
-The inject image has been checked loading its bundled `libcupti` inside a plain CUDA runtime image, and its build ran the PyTorch example on a GPU outside a container. It hasn't run inside a GPU container yet.
+The webhook is tested in a kind cluster on every change (`deploy/kubernetes/test-webhook.sh`): labelled pods get the library, others are left alone. That test has no GPU. The inject image has been checked loading its bundled `libcupti` inside a plain CUDA runtime image, and its build ran the PyTorch example on a GPU outside a container. It hasn't run inside a GPU container yet.
