@@ -156,6 +156,9 @@ inject:
 webhook:
   enabled: true
   replicas: 1
+  # Seconds a webhook pod must be ready before a rollout counts it. Pods
+  # created in the first moment after the webhook starts would otherwise miss it.
+  minReadySeconds: 5
   # Ignore: if the webhook is down, pods start without Warpspan rather than
   # not at all. Fail would block labelled pods until it is back.
   failurePolicy: Ignore

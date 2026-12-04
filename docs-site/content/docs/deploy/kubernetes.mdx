@@ -142,7 +142,7 @@ The init container asks for 100m CPU and 128Mi memory, with limits equal to requ
 Three things to know:
 
 - **An image that sets `PYTHONPATH` itself** (in its Dockerfile) loses that value, because Kubernetes can't see it. Set `PYTHONPATH` in the pod spec and the webhook puts the bridge in front of it, or use the `python: "false"` annotation and install the bridge with pip.
-- **If the webhook is down, pods start without Warpspan** rather than not at all (`webhook.failurePolicy: Ignore`). Nothing is added later; restart the pod once the webhook is back.
+- **If the webhook is down, pods start without Warpspan** rather than not at all (`webhook.failurePolicy: Ignore`). Nothing is added later; restart the pod once the webhook is back. At install, wait for the webhook before creating pods: `helm install --wait`, or `kubectl -n warpspan rollout status deploy/warpspan-webhook`.
 
 - **A private inject image** is pulled with the GPU pod's own `imagePullSecrets`, in its namespace. The chart's `imagePullSecrets` covers only the agent, gateway and webhook.
 

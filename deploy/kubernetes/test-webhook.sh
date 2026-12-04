@@ -52,6 +52,11 @@ install --set webhook.replicas=2
 [ "$ca1" = "$(k -n warpspan get secret warpspan-webhook -o jsonpath='{.data.ca\.crt}')" ] || fail "the upgrade replaced the CA"
 
 k create namespace ml
+# Straight after the rollout is reported done, with no pause: the webhook must
+# already be reachable (minReadySeconds), or this pod is admitted unchanged.
+k -n ml run first --image=busybox:1.37 --labels=warpspan.razin.ai/inject=true --command -- sleep 3600
+[ "$(k -n ml get pod first -o jsonpath='{.spec.initContainers[*].name}')" = warpspan-init ] \
+  || fail "a pod created right after the rollout was not injected"
 k create namespace team
 k label namespace team warpspan.razin.ai/inject=true
 

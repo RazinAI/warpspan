@@ -48,6 +48,10 @@ metadata:
     {{- include "warpspan.webhookLabels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.webhook.replicas }}
+  # A pod counts as available only after it has been ready this long: by then
+  # the cluster routes the Service to it, so "helm install --wait" and
+  # "kubectl rollout status" return when labelled pods will really be injected.
+  minReadySeconds: {{ .Values.webhook.minReadySeconds }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "warpspan.name" . }}
